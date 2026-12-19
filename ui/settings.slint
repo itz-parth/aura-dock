@@ -289,9 +289,8 @@ export component SettingsView inherits VerticalLayout {
                         enabled: root.cookie-input != "";
                         mouse-cursor: root.cookie-input != "" ? pointer : default;
                         clicked => {
+                            // Result is reported asynchronously via the controller's auth feedback.
                             root.save-cookies(root.cookie-input);
-                            root.cookie-input = "";
-                            root.cookie-feedback = "Cookies saved";
                         }
                     }
 
@@ -315,8 +314,8 @@ export component SettingsView inherits VerticalLayout {
                     clr-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => {
+                            // Result is reported asynchronously via the controller's auth feedback.
                             root.clear-cookies();
-                            root.cookie-feedback = "Cookies cleared";
                         }
                     }
 

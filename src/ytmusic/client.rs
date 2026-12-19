@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tracing::{debug, warn};
+use tracing::debug;
 use ytmapi_rs::auth::noauth::NoAuthToken;
 use ytmapi_rs::auth::BrowserToken;
 use ytmapi_rs::common::{PlaylistID, VideoID, YoutubeID};
@@ -54,15 +54,13 @@ impl YtMusicClient {
 
     async fn build_session(cookies: Option<&str>) -> Result<YtSession> {
         if let Some(raw) = cookies.map(str::trim).filter(|s| !s.is_empty()) {
-            match YtMusic::from_cookie(raw).await {
-                Ok(yt) => {
-                    debug!("Initialized authenticated YtMusicClient");
-                    return Ok(YtSession::Authenticated(yt));
-                }
-                Err(err) => {
-                    warn!("Failed to initialize YtMusic with cookies ({err}); falling back to unauthenticated");
-                }
-            }
+            // Cookies were explicitly supplied: surface invalid/expired credentials to the
+            // caller instead of silently reporting a successful (unauthenticated) session.
+            let yt = YtMusic::from_cookie(raw)
+                .await
+                .map_err(|err| anyhow::anyhow!("Invalid or expired YouTube Music cookies: {err}"))?;
+            debug!("Initialized authenticated YtMusicClient");
+            return Ok(YtSession::Authenticated(yt));
         }
 
         let yt = YtMusic::new_unauthenticated()

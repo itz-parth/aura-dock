@@ -74,6 +74,7 @@ export component MainWindow inherits Window {
     in property <bool> show-taskbar-pill: true;
     in property <int> audio-quality: 1;
     in property <bool> has-auth-cookies: false;
+    in property <string> auth-feedback: "";
 
     // Callbacks
     callback hide-flyout();
@@ -377,7 +378,8 @@ export component MainWindow inherits Window {
                     enqueue-track(idx) => { root.enqueue-search-track(idx); }
                     open-playlist(id) => {
                         root.open-playlist(id);
-                        root.active-tab = 2;
+                        // Playlist tracks are populated into search-results, which the Search tab renders.
+                        root.active-tab = 1;
                     }
                 }
 
@@ -398,6 +400,7 @@ export component MainWindow inherits Window {
                     show-taskbar-pill: root.show-taskbar-pill;
                     audio-quality: root.audio-quality;
                     has-auth-cookies: root.has-auth-cookies;
+                    cookie-feedback: root.auth-feedback;
 
                     set-theme-mode(m) => { root.set-theme-mode(m); }
                     toggle-startup => { root.toggle-startup(); }

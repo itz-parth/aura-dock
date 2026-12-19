@@ -45,7 +45,7 @@ pub fn is_immersive_dark_setting_change(lparam: LPARAM) -> bool {
     if lparam.0 == 0 {
         return true;
     }
-    if (lparam.0 as usize) % std::mem::align_of::<u16>() != 0 {
+    if !(lparam.0 as usize).is_multiple_of(std::mem::align_of::<u16>()) {
         return false;
     }
 

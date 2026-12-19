@@ -276,7 +276,7 @@ mod tests {
     }
 
     fn single_dib_ico(header_size: u32) -> Vec<u8> {
-        let mut payload = vec![0u8; 40 + 1 * 1 * 4];
+        let mut payload = vec![0u8; 44];
         payload[0..4].copy_from_slice(&header_size.to_le_bytes());
         payload[14..16].copy_from_slice(&32u16.to_le_bytes());
 

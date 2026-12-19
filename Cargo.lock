@@ -5778,6 +5778,7 @@ dependencies = [
  "rubato",
  "rusty_ytdl",
  "serde",
+ "serde_json",
  "slint",
  "slint-build",
  "souvlaki",

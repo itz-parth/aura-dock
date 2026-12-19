@@ -140,6 +140,7 @@ pub enum UiCommand {
     TogglePlayPause,
     Play,
     Pause,
+    Stop,
     Next,
     Previous,
     Seek(Duration),
@@ -186,6 +187,8 @@ pub struct UiState {
     pub show_taskbar_pill: bool,
     pub config: AppConfig,
     pub has_auth_cookies: bool,
+    /// Deferred result message for the cookie save/clear flow (shown in Settings).
+    pub auth_feedback: Option<String>,
     pub error_banner: Option<String>,
 }
 
@@ -217,6 +220,7 @@ impl Default for UiState {
             show_taskbar_pill: true,
             config: AppConfig::default(),
             has_auth_cookies: false,
+            auth_feedback: None,
             error_banner: None,
         }
     }
@@ -233,6 +237,21 @@ pub enum AudioCommand {
     Seek(Duration),
     SetVolume(f32),
     Stop,
+}
+
+impl std::fmt::Debug for AudioCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AudioCommand::LoadAndPlay { format_hint, .. } => {
+                write!(f, "LoadAndPlay(format_hint={format_hint})")
+            }
+            AudioCommand::Pause => write!(f, "Pause"),
+            AudioCommand::Resume => write!(f, "Resume"),
+            AudioCommand::Seek(d) => write!(f, "Seek({d:?})"),
+            AudioCommand::SetVolume(v) => write!(f, "SetVolume({v})"),
+            AudioCommand::Stop => write!(f, "Stop"),
+        }
+    }
 }
 
 /// Events emitted by the Decoder Thread / WASAPI Output back to the Async Controller.
