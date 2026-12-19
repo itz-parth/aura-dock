@@ -22,6 +22,9 @@ pub const BUFFER_CAPACITY: usize = 3 * 1024 * 1024;
 /// for faster initial MP4/sidx probing and fewer round trips.
 pub const CHUNK_SIZE: usize = 512 * 1024;
 
+/// Smaller first request for fast decoder probing, including after a seek.
+pub const INITIAL_CHUNK_SIZE: usize = 64 * 1024;
+
 /// Maximum consecutive transient network retries before triggering re-resolve or erroring.
 const MAX_CHUNK_RETRIES: usize = 3;
 const MAX_RE_RESOLVES: usize = 2;
@@ -447,6 +450,8 @@ async fn run_fetcher(
 ) {
     let mut retries = 0usize;
     let mut re_resolves = 0usize;
+    let mut fetch_generation = None;
+    let mut initial_fetch = true;
 
     loop {
         let (fetch_offset, total_len, generation, closed, eof) = {
@@ -466,6 +471,11 @@ async fn run_fetcher(
             return;
         }
 
+        if fetch_generation != Some(generation) {
+            fetch_generation = Some(generation);
+            initial_fetch = true;
+        }
+
         if eof || total_len.is_some_and(|total| fetch_offset >= total) {
             if let Ok(mut state) = shared.state.lock() {
                 if state.generation == generation {
@@ -481,9 +491,10 @@ async fn run_fetcher(
         // Wait until the circular buffer has room for at least some data before issuing a Range GET.
         wait_for_buffer_space(&shared, generation).await;
 
+        let chunk_size = if initial_fetch { INITIAL_CHUNK_SIZE } else { CHUNK_SIZE };
         let range_end = match total_len {
-            Some(total) if total > 0 => (fetch_offset + CHUNK_SIZE as u64 - 1).min(total - 1),
-            _ => fetch_offset + CHUNK_SIZE as u64 - 1,
+            Some(total) if total > 0 => (fetch_offset + chunk_size as u64 - 1).min(total - 1),
+            _ => fetch_offset + chunk_size as u64 - 1,
         };
 
         let fetch_fut = fetch_range_chunk(
@@ -506,6 +517,7 @@ async fn run_fetcher(
         match result {
             Ok(ChunkOutcome::Completed { total_bytes, reached_eof }) => {
                 retries = 0;
+                initial_fetch = false;
                 if let Ok(mut state) = shared.state.lock() {
                     if state.generation == generation {
                         if let Some(total) = total_bytes {
@@ -709,31 +721,44 @@ async fn fetch_range_chunk(
         return Err(FetchError::Transient(format!("Unexpected HTTP status: {status}")));
     }
 
-    let total_bytes = parse_content_range_total(
-        response
-            .headers()
-            .get(reqwest::header::CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok()),
-    );
+    let content_range = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok());
+    let content_length = response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok());
+    let (total_bytes, skip_prefix) =
+        compute_range_metadata(status, content_range, content_length, fetch_offset);
 
     let mut stream = response.bytes_stream();
     let mut received_any = false;
+    let mut skip_remaining = skip_prefix;
 
     while let Some(item) = stream.next().await {
         let chunk = item.map_err(|e| FetchError::Transient(format!("Stream read error: {e}")))?;
         if chunk.is_empty() {
             continue;
         }
+        received_any = true;
+
+        // If the server ignored the requested range (HTTP 200 with the full body), drop the
+        // leading bytes so the remaining body is written at the correct buffer offset.
+        let data = strip_leading_skipped_bytes(&chunk[..], &mut skip_remaining);
+        if data.is_empty() {
+            continue;
+        }
+
         if fetch_offset == 0 {
             if let Ok(mut probe) = shared.probe.lock() {
                 let remaining = 16usize.saturating_sub(probe.prefix.len());
-                probe.prefix.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+                probe.prefix.extend_from_slice(&data[..remaining.min(data.len())]);
             }
         }
-        received_any = true;
 
         let mut offset = 0usize;
-        while offset < chunk.len() {
+        while offset < data.len() {
             let written = {
                 let Ok(mut state) = shared.state.lock() else {
                     return Ok(ChunkOutcome::StaleGeneration);
@@ -746,8 +771,8 @@ async fn fetch_range_chunk(
                 }
                 let free = state.capacity().saturating_sub(state.unread_bytes());
                 if free > 0 {
-                    let n = free.min(chunk.len() - offset);
-                    state.push_bytes(&chunk[offset..offset + n]);
+                    let n = free.min(data.len() - offset);
+                    state.push_bytes(&data[offset..offset + n]);
                     shared.sync_buffered_fraction(&state);
                     shared.cv.notify_all();
                     n
@@ -766,7 +791,7 @@ async fn fetch_range_chunk(
 
     Ok(ChunkOutcome::Completed {
         total_bytes,
-        reached_eof: !received_any,
+        reached_eof: !received_any || skip_remaining > 0,
     })
 }
 
@@ -817,6 +842,45 @@ fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
     total_str.trim().parse::<u64>().ok()
 }
 
+/// Parses an HTTP `Content-Length` header value.
+fn parse_content_length(header: Option<&str>) -> Option<u64> {
+    header?.trim().parse::<u64>().ok()
+}
+
+/// Determines the stream's total byte length and any leading bytes to discard for a response.
+///
+/// For an HTTP 200 response without `Content-Range` (e.g. googlevideo ignoring `?range=`),
+/// the body starts at byte 0 and its full length comes from `Content-Length`. When a non-zero
+/// offset was requested, `fetch_offset` leading bytes must be skipped before buffering.
+fn compute_range_metadata(
+    status: StatusCode,
+    content_range: Option<&str>,
+    content_length: Option<&str>,
+    fetch_offset: u64,
+) -> (Option<u64>, u64) {
+    let mut total_bytes = parse_content_range_total(content_range);
+    let mut skip_prefix = 0u64;
+    if status == StatusCode::OK && content_range.is_none() {
+        if total_bytes.is_none() {
+            total_bytes = parse_content_length(content_length);
+        }
+        if fetch_offset > 0 {
+            skip_prefix = fetch_offset;
+        }
+    }
+    (total_bytes, skip_prefix)
+}
+
+/// Consumes up to `*skip_remaining` bytes from the front of `data` and returns the remainder.
+fn strip_leading_skipped_bytes<'a>(data: &'a [u8], skip_remaining: &mut u64) -> &'a [u8] {
+    if *skip_remaining == 0 {
+        return data;
+    }
+    let skip = (*skip_remaining).min(data.len() as u64) as usize;
+    *skip_remaining -= skip as u64;
+    &data[skip..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -854,6 +918,55 @@ mod tests {
         );
         assert_eq!(parse_content_range_total(Some("bytes 0-100/*")), None);
         assert_eq!(parse_content_range_total(None), None);
+    }
+
+    #[test]
+    fn parse_content_length_header() {
+        assert_eq!(parse_content_length(Some("1048576")), Some(1_048_576));
+        assert_eq!(parse_content_length(Some(" 2048 \r\n")), Some(2048));
+        assert_eq!(parse_content_length(Some("not-a-number")), None);
+        assert_eq!(parse_content_length(Some("")), None);
+        assert_eq!(parse_content_length(None), None);
+    }
+
+    #[test]
+    fn range_ignored_200_uses_content_length_and_skips_prefix() {
+        let (total, skip) = compute_range_metadata(
+            StatusCode::OK,
+            None,
+            Some("5000000"),
+            524_288,
+        );
+        assert_eq!(total, Some(5_000_000));
+        assert_eq!(skip, 524_288);
+
+        // Offset 0: full body from the start, no prefix skipped.
+        let (total0, skip0) = compute_range_metadata(StatusCode::OK, None, Some("1234"), 0);
+        assert_eq!(total0, Some(1234));
+        assert_eq!(skip0, 0);
+
+        // Normal 206 response: total from Content-Range and no skip.
+        let (total206, skip206) = compute_range_metadata(
+            StatusCode::PARTIAL_CONTENT,
+            Some("bytes 1024-2047/4096"),
+            Some("1024"),
+            1024,
+        );
+        assert_eq!(total206, Some(4096));
+        assert_eq!(skip206, 0);
+    }
+
+    #[test]
+    fn strip_leading_skipped_bytes_across_chunks() {
+        let chunks: [&[u8]; 3] = [b"abcd", b"efgh", b"ijkl"];
+        let mut skip_remaining = 6u64;
+        let mut collected = Vec::new();
+        for chunk in chunks {
+            let data = strip_leading_skipped_bytes(chunk, &mut skip_remaining);
+            collected.extend_from_slice(data);
+        }
+        assert_eq!(skip_remaining, 0);
+        assert_eq!(collected, b"ghijkl");
     }
 
     #[test]

@@ -3,9 +3,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use crossbeam_channel::{Receiver, Sender};
-use ringbuf::traits::{Observer, Producer, Split};
-use ringbuf::{HeapProd, HeapRb};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use ringbuf::traits::{Observer, Producer};
+use ringbuf::HeapProd;
 use rubato::{FftFixedInOut, Resampler};
 use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
@@ -26,6 +26,34 @@ const RINGBUF_DURATION_MS: usize = 200;
 const RESAMPLER_CHUNK_FRAMES: usize = 1024;
 /// Minimum interval between `PositionUpdate` events sent to the Async Controller.
 const POSITION_EMIT_INTERVAL: Duration = Duration::from_millis(200);
+/// Backoff after a transient decode I/O error that has no fatal stream error yet.
+const TRANSIENT_DECODE_IO_BACKOFF: Duration = Duration::from_millis(10);
+/// Consecutive transient decode I/O errors before treating the failure as fatal.
+const MAX_TRANSIENT_DECODE_IO_ERRORS: u32 = 5;
+/// Maximum output-device reopen attempts before surfacing an error.
+const MAX_OUTPUT_RECOVERY_ATTEMPTS: u32 = 5;
+/// Initial and maximum delay between output-device reopen attempts.
+const OUTPUT_RECOVERY_BASE_BACKOFF_MS: u64 = 100;
+const OUTPUT_RECOVERY_MAX_BACKOFF_MS: u64 = 1600;
+/// Extra grace after the nominal ring-buffer duration when flushing/draining at track end.
+const TRACK_END_DRAIN_GRACE_MS: u64 = 1000;
+
+/// Outcome of a single `decode_next_packet` step.
+enum DecodeOutcome {
+    Continue,
+    Ended,
+    Error,
+}
+
+/// Outcome of an output-device recovery attempt.
+enum RecoveryStep {
+    /// Loop around again (after a backoff sleep or a handled command).
+    Retry,
+    /// Output is open and decoding can resume.
+    Ready,
+    /// Command channel disconnected; exit the decoder thread.
+    Disconnected,
+}
 
 /// Spawns the dedicated OS decoder thread.
 ///
@@ -58,6 +86,8 @@ struct ActiveTrack {
 
 struct TrackResampler {
     inner: FftFixedInOut<f32>,
+    /// Input sample rate this resampler was created for; used to detect mid-stream rate changes.
+    in_rate: u32,
     channels: usize,
     staging_interleaved: Vec<f32>,
     planar_in: Vec<Vec<f32>>,
@@ -78,6 +108,7 @@ impl TrackResampler {
 
         Ok(Self {
             inner,
+            in_rate,
             channels,
             staging_interleaved: Vec::with_capacity(chunk_frames * channels * 2),
             planar_in,
@@ -173,6 +204,11 @@ struct DecoderThread {
     paused: bool,
     pending_pcm: Vec<f32>,
     pending_offset: usize,
+    /// Reusable channel-adaptation scratch buffer (avoids per-packet allocation).
+    adapt_buf: Vec<f32>,
+    consecutive_decode_io_errors: u32,
+    output_recovery_attempts: u32,
+    next_output_retry_at: Option<Instant>,
 }
 
 impl DecoderThread {
@@ -191,6 +227,10 @@ impl DecoderThread {
             paused: false,
             pending_pcm: Vec::with_capacity(8192),
             pending_offset: 0,
+            adapt_buf: Vec::with_capacity(8192),
+            consecutive_decode_io_errors: 0,
+            output_recovery_attempts: 0,
+            next_output_retry_at: None,
         }
     }
 
@@ -201,10 +241,24 @@ impl DecoderThread {
             // 1. Handle device hot-swap if signaled by the CPAL error callback.
             if self.controls.take_device_changed() {
                 if let Err(err) = self.rebuild_output() {
-                    tracing::error!("Failed to hot-swap audio output device: {err:#}");
-                    let _ = self
-                        .event_tx
-                        .try_send(AudioEvent::Error(format!("Audio device error: {err}")));
+                    tracing::warn!("Failed to hot-swap audio output device: {err:#}");
+                    if self.active.is_none() {
+                        let _ = self
+                            .event_tx
+                            .try_send(AudioEvent::Error(format!("Audio device error: {err}")));
+                    }
+                    // If a track is active, the recovery path below retries with backoff
+                    // and only surfaces an error after repeated failures.
+                }
+            }
+
+            // 1b. If output is missing while a track is active (e.g. failed hot-swap open),
+            // retry opening it with bounded backoff instead of spinning with `output == None`.
+            if self.active.is_some() && self.output.is_none() {
+                match self.recover_output() {
+                    RecoveryStep::Disconnected => break,
+                    RecoveryStep::Retry => continue,
+                    RecoveryStep::Ready => {}
                 }
             }
 
@@ -242,13 +296,76 @@ impl DecoderThread {
             }
 
             // 4. Decode the next packet and push PCM into ringbuf.
-            if !self.decode_next_packet() {
-                // Track ended or errored; active track was cleared.
-                self.wait_for_ringbuf_drain();
+            match self.decode_next_packet() {
+                DecodeOutcome::Continue => {}
+                DecodeOutcome::Ended => self.finish_track(),
+                DecodeOutcome::Error => {
+                    // Track errored; drain any already-buffered audio while staying responsive.
+                    self.pending_pcm.clear();
+                    self.pending_offset = 0;
+                    self.wait_for_ringbuf_drain();
+                }
             }
         }
 
         tracing::info!("Audio decoder thread exiting");
+    }
+
+    /// Retries opening the output device with bounded exponential backoff while a track is active.
+    fn recover_output(&mut self) -> RecoveryStep {
+        if let Some(next_at) = self.next_output_retry_at {
+            let now = Instant::now();
+            if now < next_at {
+                let wait = (next_at - now).min(Duration::from_millis(25));
+                match self.cmd_rx.recv_timeout(wait) {
+                    Ok(cmd) => {
+                        if !self.handle_command(cmd) {
+                            return RecoveryStep::Disconnected;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return RecoveryStep::Disconnected,
+                }
+                return RecoveryStep::Retry;
+            }
+        }
+
+        match self.rebuild_output() {
+            Ok(_) => {
+                tracing::info!("Audio output recovered");
+                RecoveryStep::Ready
+            }
+            Err(err) => {
+                self.output_recovery_attempts = self.output_recovery_attempts.saturating_add(1);
+                if self.output_recovery_attempts >= MAX_OUTPUT_RECOVERY_ATTEMPTS {
+                    tracing::error!(
+                        "Audio output recovery failed after {} attempts: {err:#}",
+                        self.output_recovery_attempts
+                    );
+                    self.active = None;
+                    self.paused = false;
+                    self.pending_pcm.clear();
+                    self.pending_offset = 0;
+                    self.output_recovery_attempts = 0;
+                    self.next_output_retry_at = None;
+                    let _ = self
+                        .event_tx
+                        .try_send(AudioEvent::Error(format!("Audio output error: {err}")));
+                } else {
+                    let exp = (self.output_recovery_attempts - 1).min(10);
+                    let delay_ms = (OUTPUT_RECOVERY_BASE_BACKOFF_MS << exp)
+                        .min(OUTPUT_RECOVERY_MAX_BACKOFF_MS);
+                    self.next_output_retry_at =
+                        Some(Instant::now() + Duration::from_millis(delay_ms));
+                    tracing::warn!(
+                        "Audio output reopen failed (attempt {}/{}): {err:#}; retrying in {delay_ms} ms",
+                        self.output_recovery_attempts,
+                        MAX_OUTPUT_RECOVERY_ATTEMPTS
+                    );
+                }
+                RecoveryStep::Retry
+            }
+        }
     }
 
     /// Returns `false` if the channel disconnected (never happens unless dropped).
@@ -279,6 +396,7 @@ impl DecoderThread {
                 self.paused = false;
                 self.pending_pcm.clear();
                 self.pending_offset = 0;
+                self.consecutive_decode_io_errors = 0;
                 self.controls.set_paused(true);
             }
         }
@@ -299,36 +417,44 @@ impl DecoderThread {
         self.pending_pcm.clear();
         self.pending_offset = 0;
 
-        // Probe the active WASAPI device format first so the 200 ms PCM ring buffer is sized
-        // accurately for 44.1 kHz, 48 kHz, 96 kHz, 192 kHz, or multi-channel DACs.
-        let (probe_rate, probe_channels) = AudioOutput::probe_default_format()?;
-        let capacity = ((probe_rate as usize) * probe_channels * RINGBUF_DURATION_MS) / 1000;
-        let rb = HeapRb::<f32>::new(capacity.max(4096));
-        let (prod, cons) = rb.split();
-
-        let out = AudioOutput::open_default(cons, self.controls.clone(), self.event_tx.clone())?;
+        // Query the device and size the ~200 ms ring buffer from the same config in one step,
+        // avoiding the probe-vs-open device-change race.
+        let (out, prod) = AudioOutput::open_default_with_buffer(
+            self.controls.clone(),
+            self.event_tx.clone(),
+            RINGBUF_DURATION_MS,
+        )?;
         let rate = out.sample_rate;
         let channels = out.channels;
         let device_name = out.device_name.clone();
 
+        // If a track is currently active, prepare its resampler for the new device rate/channels
+        // before committing the new output handle.
+        let new_resampler = if let Some(ref active) = self.active {
+            match active.decoder.codec_params().sample_rate {
+                Some(src_rate) if src_rate != rate => {
+                    Some(TrackResampler::new(src_rate, rate, channels)?)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         // Report the active output device + negotiated sample rate to the controller.
         let _ = self.event_tx.try_send(AudioEvent::OutputInfo {
-            device_name: device_name.clone(),
+            device_name,
             sample_rate_hz: rate,
         });
 
         self.output = Some(out);
         self.producer = Some(prod);
+        self.consecutive_decode_io_errors = 0;
+        self.output_recovery_attempts = 0;
+        self.next_output_retry_at = None;
 
-        // If a track is currently active, reinitialize its resampler for the new device rate/channels.
         if let Some(ref mut active) = self.active {
-            if let Some(src_rate) = active.decoder.codec_params().sample_rate {
-                active.resampler = if src_rate != rate {
-                    Some(TrackResampler::new(src_rate, rate, channels)?)
-                } else {
-                    None
-                };
-            }
+            active.resampler = new_resampler;
         }
 
         tracing::info!("WASAPI output opened: {rate} Hz, {channels} ch");
@@ -339,6 +465,7 @@ impl DecoderThread {
         self.active = None;
         self.pending_pcm.clear();
         self.pending_offset = 0;
+        self.consecutive_decode_io_errors = 0;
         self.paused = false;
         self.controls.set_paused(false);
 
@@ -459,6 +586,7 @@ impl DecoderThread {
 
         self.pending_pcm.clear();
         self.pending_offset = 0;
+        self.consecutive_decode_io_errors = 0;
         if let Some(ref mut resampler) = active.resampler {
             resampler.reset();
         }
@@ -492,35 +620,38 @@ impl DecoderThread {
         }
     }
 
-    /// Decodes the next packet for the active track. Returns `false` when the track ends or errors.
-    fn decode_next_packet(&mut self) -> bool {
+    /// Decodes the next packet for the active track.
+    fn decode_next_packet(&mut self) -> DecodeOutcome {
         let Some(device_out) = self.output.as_ref() else {
-            return false;
+            return DecodeOutcome::Continue;
         };
         let device_rate = device_out.sample_rate;
         let device_channels = device_out.channels;
 
         let Some(ref mut active) = self.active else {
-            return false;
+            return DecodeOutcome::Continue;
         };
 
         let packet = match active.format.next_packet() {
             Ok(pkt) => pkt,
             Err(SymphoniaError::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof => {
-                // Flush resampler tail if any.
+                // Flush the resampler tail into pending PCM. `run()` pushes the tail fully into
+                // the ring buffer and waits for the ring buffer to drain before emitting
+                // `TrackEnded`, so an immediate LoadAndPlay cannot clip the last ~200 ms.
+                self.pending_pcm.clear();
+                self.pending_offset = 0;
                 if let Some(ref mut resampler) = active.resampler {
-                    self.pending_pcm.clear();
-                    self.pending_offset = 0;
-                    let _ = resampler.flush(&mut self.pending_pcm);
-                    self.push_pending_to_ringbuf();
+                    if let Err(flush_err) = resampler.flush(&mut self.pending_pcm) {
+                        tracing::warn!("Resampler tail flush failed: {flush_err:#}");
+                    }
                 }
                 self.active = None;
-                let _ = self.event_tx.try_send(AudioEvent::TrackEnded);
-                return false;
+                self.consecutive_decode_io_errors = 0;
+                return DecodeOutcome::Ended;
             }
             Err(SymphoniaError::ResetRequired) => {
                 active.decoder.reset();
-                return true;
+                return DecodeOutcome::Continue;
             }
             Err(err) => {
                 let msg = active
@@ -530,12 +661,12 @@ impl DecoderThread {
                 tracing::error!("Demux error: {msg} (raw: {err})");
                 self.active = None;
                 let _ = self.event_tx.try_send(AudioEvent::Error(msg));
-                return false;
+                return DecodeOutcome::Error;
             }
         };
 
         if packet.track_id() != active.track_id {
-            return true;
+            return DecodeOutcome::Continue;
         }
 
         // Emit throttled position updates.
@@ -555,16 +686,39 @@ impl DecoderThread {
             Ok(buf) => buf,
             Err(SymphoniaError::DecodeError(msg)) => {
                 tracing::warn!("Skipping corrupt audio frame: {msg}");
-                return true;
+                return DecodeOutcome::Continue;
             }
             Err(SymphoniaError::IoError(err)) => {
                 if let Some(fatal) = active.stats.take_error() {
                     tracing::error!("Fatal stream I/O error during decode: {fatal} (raw: {err})");
                     self.active = None;
+                    self.consecutive_decode_io_errors = 0;
                     let _ = self.event_tx.try_send(AudioEvent::Error(fatal));
-                    return false;
+                    return DecodeOutcome::Error;
                 }
-                return true;
+                self.consecutive_decode_io_errors =
+                    self.consecutive_decode_io_errors.saturating_add(1);
+                if self.consecutive_decode_io_errors >= MAX_TRANSIENT_DECODE_IO_ERRORS {
+                    tracing::error!(
+                        "Fatal stream I/O error during decode after {} consecutive failures: {err}",
+                        self.consecutive_decode_io_errors
+                    );
+                    self.active = None;
+                    self.consecutive_decode_io_errors = 0;
+                    let _ = self
+                        .event_tx
+                        .try_send(AudioEvent::Error(format!("Stream I/O error: {err}")));
+                    return DecodeOutcome::Error;
+                }
+                tracing::warn!(
+                    "Transient stream I/O error during decode ({}/{}): {err}",
+                    self.consecutive_decode_io_errors,
+                    MAX_TRANSIENT_DECODE_IO_ERRORS
+                );
+                // Avoid a tight spin while the stream is briefly starved; a new command can
+                // still be processed on the next loop iteration.
+                thread::sleep(TRANSIENT_DECODE_IO_BACKOFF);
+                return DecodeOutcome::Continue;
             }
             Err(err) => {
                 tracing::error!("Fatal decode error: {err}");
@@ -572,9 +726,10 @@ impl DecoderThread {
                 let _ = self
                     .event_tx
                     .try_send(AudioEvent::Error(format!("Decode error: {err}")));
-                return false;
+                return DecodeOutcome::Error;
             }
         };
+        self.consecutive_decode_io_errors = 0;
 
         let spec = *decoded.spec();
         let src_channels = spec.channels.count().max(1);
@@ -597,7 +752,13 @@ impl DecoderThread {
         let raw_samples = sample_buf.samples();
 
         // Ensure resampler matches current decoded sample rate (handles mid-stream rate changes).
-        if src_rate != device_rate && active.resampler.is_none() {
+        if src_rate == device_rate {
+            active.resampler = None;
+        } else if active
+            .resampler
+            .as_ref()
+            .is_none_or(|r| r.in_rate != src_rate)
+        {
             match TrackResampler::new(src_rate, device_rate, device_channels) {
                 Ok(r) => active.resampler = Some(r),
                 Err(err) => {
@@ -606,7 +767,7 @@ impl DecoderThread {
                     let _ = self
                         .event_tx
                         .try_send(AudioEvent::Error(format!("Resampler error: {err}")));
-                    return false;
+                    return DecodeOutcome::Error;
                 }
             }
         }
@@ -622,18 +783,23 @@ impl DecoderThread {
                     let _ = self
                         .event_tx
                         .try_send(AudioEvent::Error(format!("Resample error: {err}")));
-                    return false;
+                    return DecodeOutcome::Error;
                 }
             } else {
-                let mut adapted = Vec::new();
-                adapt_channels(raw_samples, src_channels, device_channels, &mut adapted);
-                if let Err(err) = resampler.push_and_process(&adapted, &mut self.pending_pcm) {
+                self.adapt_buf.clear();
+                adapt_channels(
+                    raw_samples,
+                    src_channels,
+                    device_channels,
+                    &mut self.adapt_buf,
+                );
+                if let Err(err) = resampler.push_and_process(&self.adapt_buf, &mut self.pending_pcm) {
                     tracing::error!("Resample error: {err:#}");
                     self.active = None;
                     let _ = self
                         .event_tx
                         .try_send(AudioEvent::Error(format!("Resample error: {err}")));
-                    return false;
+                    return DecodeOutcome::Error;
                 }
             }
         } else if src_channels == device_channels {
@@ -648,7 +814,107 @@ impl DecoderThread {
         }
 
         self.push_pending_to_ringbuf();
-        true
+        DecodeOutcome::Continue
+    }
+
+    /// Pushes any flushed tail fully into the ring buffer, waits for the ring buffer to empty,
+    /// and only then emits `TrackEnded`. A new LoadAndPlay/Stop aborts the event.
+    fn finish_track(&mut self) {
+        let deadline = Instant::now()
+            + Duration::from_millis(RINGBUF_DURATION_MS as u64 + TRACK_END_DRAIN_GRACE_MS);
+
+        if self.poll_track_end_commands() {
+            return;
+        }
+
+        // Push the flushed resampler tail until it is fully accepted; the producer may return 0
+        // when the ring buffer is momentarily full.
+        while self.pending_offset < self.pending_pcm.len() {
+            self.push_pending_to_ringbuf();
+            if self.pending_offset >= self.pending_pcm.len() {
+                break;
+            }
+            match self.cmd_rx.recv_timeout(Duration::from_millis(8)) {
+                Ok(cmd) => {
+                    let abort = Self::command_aborts_track_end(&cmd);
+                    if !self.handle_command(cmd) {
+                        return;
+                    }
+                    if abort || self.active.is_some() {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!("Timed out pushing resampler tail into ring buffer");
+                break;
+            }
+        }
+        self.pending_pcm.clear();
+        self.pending_offset = 0;
+
+        if self.poll_track_end_commands() {
+            return;
+        }
+
+        // Wait until the ring buffer is empty so buffered audio finishes playing before TrackEnded.
+        loop {
+            if self.poll_track_end_commands() {
+                return;
+            }
+            let empty = match self.producer.as_ref() {
+                Some(prod) => prod.is_empty(),
+                None => true,
+            };
+            if empty || Instant::now() >= deadline {
+                break;
+            }
+            match self.cmd_rx.recv_timeout(Duration::from_millis(15)) {
+                Ok(cmd) => {
+                    let abort = Self::command_aborts_track_end(&cmd);
+                    if !self.handle_command(cmd) {
+                        return;
+                    }
+                    if abort || self.active.is_some() {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+
+        // Final check for a command that arrived just as the ring buffer emptied.
+        if self.poll_track_end_commands() || self.active.is_some() {
+            return;
+        }
+        let _ = self.event_tx.try_send(AudioEvent::TrackEnded);
+    }
+
+    /// Handles any queued commands without blocking; returns `true` if draining should abort
+    /// (new track loaded, stopped, or command channel disconnected).
+    fn poll_track_end_commands(&mut self) -> bool {
+        loop {
+            match self.cmd_rx.try_recv() {
+                Ok(cmd) => {
+                    let abort = Self::command_aborts_track_end(&cmd);
+                    if !self.handle_command(cmd) {
+                        return true;
+                    }
+                    if abort || self.active.is_some() {
+                        return true;
+                    }
+                }
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => return true,
+            }
+        }
+    }
+
+    fn command_aborts_track_end(cmd: &AudioCommand) -> bool {
+        matches!(cmd, AudioCommand::LoadAndPlay { .. } | AudioCommand::Stop)
     }
 
     fn push_pending_to_ringbuf(&mut self) {
@@ -666,9 +932,10 @@ impl DecoderThread {
     }
 
     fn wait_for_ringbuf_drain(&mut self) {
-        // Allow buffered audio (~200ms) to finish playing when a track ends,
+        // Allow buffered audio (~200ms) to finish playing after an error,
         // while still waking immediately on any new AudioCommand.
-        let deadline = Instant::now() + Duration::from_millis(RINGBUF_DURATION_MS as u64);
+        let deadline = Instant::now()
+            + Duration::from_millis(RINGBUF_DURATION_MS as u64 + TRACK_END_DRAIN_GRACE_MS);
         while Instant::now() < deadline {
             if let Some(ref prod) = self.producer {
                 if prod.is_empty() {
@@ -678,7 +945,9 @@ impl DecoderThread {
                 break;
             }
             if let Ok(cmd) = self.cmd_rx.recv_timeout(Duration::from_millis(15)) {
-                self.handle_command(cmd);
+                if !self.handle_command(cmd) {
+                    return;
+                }
                 if self.active.is_some() {
                     break;
                 }

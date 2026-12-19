@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, Stream, StreamConfig};
 use crossbeam_channel::Sender;
-use ringbuf::traits::Consumer;
-use ringbuf::HeapCons;
+use ringbuf::traits::{Consumer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::state::AudioEvent;
 
@@ -63,6 +63,7 @@ pub struct AudioOutput {
 impl AudioOutput {
     /// Queries the default WASAPI output device's `(sample_rate_hz, channels)` so the
     /// lock-free PCM ring buffer can be sized accurately before opening the stream.
+    #[allow(dead_code)]
     pub fn probe_default_format() -> Result<(u32, usize)> {
         let host = cpal::default_host();
         let device = host
@@ -75,10 +76,98 @@ impl AudioOutput {
         Ok((stream_config.sample_rate.0, (stream_config.channels as usize).max(1)))
     }
 
+    /// Opens the default Windows audio output device and creates a lock-free PCM ring buffer
+    /// sized for `buffer_duration_ms` using the same device query/config used to open the stream.
+    ///
+    /// This avoids querying the default device twice (which could race with a device change
+    /// between probing the format and opening the stream).
+    pub fn open_default_with_buffer(
+        controls: OutputControls,
+        event_tx: Sender<AudioEvent>,
+        buffer_duration_ms: usize,
+    ) -> Result<(Self, HeapProd<f32>)> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .context("No default WASAPI audio output device available")?;
+
+        let device_name = device
+            .name()
+            .unwrap_or_else(|_| "Unknown output device".to_string());
+
+        let supported_config = device
+            .default_output_config()
+            .context("Failed to query default audio output config")?;
+
+        let sample_format = supported_config.sample_format();
+        let stream_config: StreamConfig = supported_config.into();
+        let sample_rate = stream_config.sample_rate.0;
+        let channels = (stream_config.channels as usize).max(1);
+
+        let capacity = ((sample_rate as usize) * channels * buffer_duration_ms) / 1000;
+        let rb = HeapRb::<f32>::new(capacity.max(4096));
+        let (prod, cons) = rb.split();
+
+        let device_changed_flag = Arc::clone(&controls.device_changed);
+        let error_tx = event_tx.clone();
+        let err_fn = move |err: cpal::StreamError| {
+            tracing::warn!("WASAPI stream error (triggering hot-swap): {err}");
+            device_changed_flag.store(true, Ordering::Release);
+            let _ = error_tx.try_send(AudioEvent::DeviceChanged);
+        };
+
+        let mut state = CallbackState {
+            consumer: cons,
+            controls,
+            channels,
+            current_vol: 0.0, // Start at 0.0 for a click-free fade-in
+            ramp_step: 1.0 / (sample_rate as f32 * RAMP_DURATION_SECS).max(1.0),
+        };
+
+        let stream = match sample_format {
+            SampleFormat::F32 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [f32], _| state.fill_buffer(data),
+                err_fn,
+                None,
+            )?,
+            SampleFormat::I16 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [i16], _| state.fill_buffer(data),
+                err_fn,
+                None,
+            )?,
+            SampleFormat::U16 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [u16], _| state.fill_buffer(data),
+                err_fn,
+                None,
+            )?,
+            other => {
+                anyhow::bail!("Unsupported WASAPI sample format: {other:?}");
+            }
+        };
+
+        stream
+            .play()
+            .context("Failed to start WASAPI audio stream")?;
+
+        Ok((
+            Self {
+                _stream: stream,
+                sample_rate,
+                channels,
+                device_name,
+            },
+            prod,
+        ))
+    }
+
     /// Opens the default Windows audio output device, binds `consumer` to its real-time
     /// callback, and starts playback immediately.
     ///
     /// The callback performs zero heap allocations, acquires zero mutexes, and does zero I/O.
+    #[allow(dead_code)]
     pub fn open_default(
         consumer: HeapCons<f32>,
         controls: OutputControls,
