@@ -18,8 +18,9 @@ use crate::ytmusic::resolver::ResolvedStream;
 /// 3 MB circular byte buffer capacity (matches architecture memory budget).
 pub const BUFFER_CAPACITY: usize = 3 * 1024 * 1024;
 
-/// HTTP Range chunk size (256 KB, within the 256 KB - 512 KB target range).
-pub const CHUNK_SIZE: usize = 256 * 1024;
+/// HTTP Range chunk size (512 KB, within the 256 KB - 512 KB target range)
+/// for faster initial MP4/sidx probing and fewer round trips.
+pub const CHUNK_SIZE: usize = 512 * 1024;
 
 /// Maximum consecutive transient network retries before triggering re-resolve or erroring.
 const MAX_CHUNK_RETRIES: usize = 3;
@@ -202,7 +203,15 @@ impl HttpRangeMediaSource {
 
         let fetcher_shared = Arc::clone(&shared);
         handle.spawn(async move {
-            run_fetcher(fetcher_shared, client, video_id, initial_stream.url, re_resolve).await;
+            run_fetcher(
+                fetcher_shared,
+                client,
+                video_id,
+                initial_stream.url,
+                initial_stream.http_headers,
+                re_resolve,
+            )
+            .await;
         });
 
         Self { shared }
@@ -385,6 +394,7 @@ async fn run_fetcher(
     client: Client,
     video_id: String,
     mut current_url: String,
+    mut current_headers: Vec<(String, String)>,
     re_resolve: Option<ReResolveFn>,
 ) {
     let mut retries = 0usize;
@@ -429,7 +439,14 @@ async fn run_fetcher(
         };
         let range_header = format!("bytes={fetch_offset}-{range_end}");
 
-        let fetch_fut = fetch_range_chunk(&shared, &client, &current_url, &range_header, generation);
+        let fetch_fut = fetch_range_chunk(
+            &shared,
+            &client,
+            &current_url,
+            &current_headers,
+            &range_header,
+            generation,
+        );
         let result = tokio::select! {
             res = fetch_fut => res,
             _ = shared.seek_notify.notified() => {
@@ -462,12 +479,22 @@ async fn run_fetcher(
                 retries = 0;
             }
             Err(FetchError::ExpiredUrl(status)) => {
-                warn!("HTTP {status} for {video_id} at offset {fetch_offset}; attempting re-resolve");
+                warn!("HTTP {status} for {video_id} at offset {fetch_offset}; attempting re-resolve ({re_resolves}/{MAX_RE_RESOLVES})");
+                if re_resolves >= MAX_RE_RESOLVES {
+                    set_fatal_error(
+                        &shared,
+                        generation,
+                        format!("Stream URL rejected (HTTP {status}) after {MAX_RE_RESOLVES} re-resolves"),
+                    );
+                    return;
+                }
                 if let Some(ref resolver_fn) = re_resolve {
+                    re_resolves += 1;
                     match (resolver_fn)(video_id.clone()).await {
                         Ok(new_stream) => {
                             debug!("Re-resolved stream URL for {video_id}");
                             current_url = new_stream.url;
+                            current_headers = new_stream.http_headers;
                             retries = 0;
                             continue;
                         }
@@ -500,6 +527,7 @@ async fn run_fetcher(
                             re_resolves += 1;
                             if let Ok(new_stream) = (resolver_fn)(video_id.clone()).await {
                                 current_url = new_stream.url;
+                                current_headers = new_stream.http_headers;
                                 retries = 0;
                                 continue;
                             }
@@ -554,6 +582,7 @@ async fn fetch_range_chunk(
     shared: &Arc<SharedStream>,
     client: &Client,
     url: &str,
+    headers: &[(String, String)],
     range_header: &str,
     generation: u64,
 ) -> std::result::Result<ChunkOutcome, FetchError> {
@@ -563,8 +592,11 @@ async fn fetch_range_chunk(
             url.len()
         )));
     }
-    let response = client
-        .get(url)
+    let mut req = client.get(url);
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let response = req
         .header(reqwest::header::RANGE, range_header)
         .send()
         .await

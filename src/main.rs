@@ -849,6 +849,11 @@ async fn run_controller(
                         match result {
                             Ok(results) => {
                                 let urls: Vec<String> = results.iter().map(|t| t.thumbnail_url.clone()).collect();
+                                if state.status == PlaybackStatus::Stopped {
+                                    if let Some(first) = results.first() {
+                                        resolver.prefetch_now(&handle, &first.video_id, config.audio_quality);
+                                    }
+                                }
                                 state.search_results = results;
                                 fetch_search_thumbnails(urls, &mut state, &art_cache, &internal_tx);
                             }

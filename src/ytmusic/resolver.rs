@@ -30,6 +30,8 @@ pub struct ResolvedStream {
     pub content_length: Option<u64>,
     #[allow(dead_code)]
     pub bitrate: u64,
+    /// HTTP headers returned by `yt-dlp` (e.g. `User-Agent`) needed to avoid CDN HTTP 403s.
+    pub http_headers: Vec<(String, String)>,
     pub resolved_at: Instant,
 }
 
@@ -141,6 +143,7 @@ impl StreamResolver {
             format_hint,
             content_length,
             bitrate,
+            http_headers: Vec::new(),
             resolved_at: Instant::now(),
         })
     }
@@ -158,10 +161,19 @@ impl StreamResolver {
         if !should_prefetch(position, duration) {
             return;
         }
+        self.prefetch_now(handle, next_video_id, quality);
+    }
+
+    /// Immediately spawns a background task to pre-resolve `video_id` unless it is
+    /// already cached and unexpired (or currently in flight).
+    pub fn prefetch_now(&self, handle: &Handle, video_id: &str, quality: AudioQuality) {
+        if video_id.trim().is_empty() {
+            return;
+        }
 
         if let Ok(guard) = self.prefetched.lock() {
             if let Some(existing) = guard.as_ref() {
-                if existing.video_id == next_video_id && !existing.is_expired() {
+                if existing.video_id == video_id && !existing.is_expired() {
                     return;
                 }
             }
@@ -171,16 +183,16 @@ impl StreamResolver {
             let Ok(mut in_flight) = self.in_flight.lock() else {
                 return;
             };
-            if in_flight.as_deref() == Some(next_video_id) {
+            if in_flight.as_deref() == Some(video_id) {
                 return;
             }
-            *in_flight = Some(next_video_id.to_string());
+            *in_flight = Some(video_id.to_string());
         }
 
         let resolver = self.clone();
-        let target_id = next_video_id.to_string();
+        let target_id = video_id.to_string();
         handle.spawn(async move {
-            debug!("Pre-fetching stream URL for next track {target_id} (T-15s)");
+            debug!("Pre-fetching stream URL for {target_id}");
             match resolver.resolve_uncached(&target_id, quality).await {
                 Ok(stream) => {
                     if let Ok(mut guard) = resolver.prefetched.lock() {
@@ -188,7 +200,7 @@ impl StreamResolver {
                     }
                 }
                 Err(err) => {
-                    warn!("T-15s pre-fetch failed for {target_id}: {err}");
+                    warn!("Pre-fetch failed for {target_id}: {err}");
                 }
             }
             if let Ok(mut in_flight) = resolver.in_flight.lock() {
@@ -387,8 +399,8 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
 
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
         let format_selector = match quality {
-            AudioQuality::High => "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio",
-            AudioQuality::Normal => "bestaudio[ext=m4a][abr<=140]/bestaudio[ext=m4a]/bestaudio",
+            AudioQuality::High => "bestaudio[ext=m4a]/140/bestaudio[acodec^=mp4a]/bestaudio",
+            AudioQuality::Normal => "140/bestaudio[ext=m4a][abr<=140]/bestaudio[ext=m4a]/bestaudio",
         };
 
         let ytdlp_path = find_executable("yt-dlp.exe", "yt-dlp.yt-dlp");
@@ -396,12 +408,14 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
 
         let mut cmd = Command::new(&ytdlp_path);
         cmd.args([
+            "--no-config",
+            "--skip-download",
             "-f",
             format_selector,
             "--no-playlist",
             "--no-warnings",
             "--print",
-            "%(ext)s\t%(abr)s\t%(filesize)s\t%(url)s",
+            "%(ext)s\t%(abr)s\t%(filesize)s\t%(http_headers.User-Agent)s\t%(http_headers.Referer)s\t%(url)s",
             &watch_url,
         ]);
 
@@ -446,11 +460,21 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
             .find(|l| !l.trim().is_empty())
             .ok_or_else(|| anyhow::anyhow!("yt-dlp returned empty output"))?;
 
-        let mut parts = line.splitn(4, '\t');
+        let mut parts = line.splitn(6, '\t');
         let ext = parts.next().unwrap_or("m4a").trim();
         let abr_kbps = parts.next().unwrap_or("").trim().parse::<f64>().ok();
         let content_length = parts.next().unwrap_or("").trim().parse::<u64>().ok();
+        let user_agent = parts.next().unwrap_or("").trim();
+        let referer = parts.next().unwrap_or("").trim();
         let url = parts.next().unwrap_or("").trim();
+
+        let mut http_headers = Vec::new();
+        if !user_agent.is_empty() && user_agent != "NA" {
+            http_headers.push(("User-Agent".to_string(), user_agent.to_string()));
+        }
+        if !referer.is_empty() && referer != "NA" {
+            http_headers.push(("Referer".to_string(), referer.to_string()));
+        }
 
         if !url.starts_with("http://") && !url.starts_with("https://") {
             anyhow::bail!("yt-dlp returned invalid URL (len={})", url.len());
@@ -464,8 +488,9 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
         let bitrate = abr_kbps.map(|k| (k * 1000.0) as u64).unwrap_or(0);
 
         info!(
-            "Resolved {video_id} via yt-dlp ({}): hint={format_hint}, bitrate={bitrate}, content_length={content_length:?}",
-            ytdlp_path.display()
+            "Resolved {video_id} via yt-dlp ({}): hint={format_hint}, bitrate={bitrate}, content_length={content_length:?}, headers={}",
+            ytdlp_path.display(),
+            http_headers.len()
         );
 
         Ok(ResolvedStream {
@@ -474,6 +499,7 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
             format_hint,
             content_length,
             bitrate,
+            http_headers,
             resolved_at: Instant::now(),
         })
     })
