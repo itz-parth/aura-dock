@@ -20,6 +20,3 @@ cargo test
 cargo build --release
 .\target\release\rust-ytm-widget.exe
 ```
-
-## Architecture
-See [windows-11-rust-ytmusic-widget-architecture.md](windows-11-rust-ytmusic-widget-architecture.md).
