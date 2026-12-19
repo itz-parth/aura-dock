@@ -61,6 +61,20 @@ pub struct AudioOutput {
 }
 
 impl AudioOutput {
+    /// Queries the default WASAPI output device's `(sample_rate_hz, channels)` so the
+    /// lock-free PCM ring buffer can be sized accurately before opening the stream.
+    pub fn probe_default_format() -> Result<(u32, usize)> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .context("No default WASAPI audio output device available")?;
+        let supported_config = device
+            .default_output_config()
+            .context("Failed to query default audio output config")?;
+        let stream_config: StreamConfig = supported_config.into();
+        Ok((stream_config.sample_rate.0, (stream_config.channels as usize).max(1)))
+    }
+
     /// Opens the default Windows audio output device, binds `consumer` to its real-time
     /// callback, and starts playback immediately.
     ///

@@ -299,6 +299,7 @@ async fn run_controller(
     hwnd_rx: Receiver<isize>,
 ) {
     let http_client = reqwest::Client::builder()
+        .http1_only()
         .timeout(Duration::from_secs(20))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
@@ -362,6 +363,7 @@ async fn run_controller(
             gen: u64,
             source: HttpRangeMediaSource,
             format_hint: String,
+            bitrate_kbps: u32,
         },
         StreamFailed {
             gen: u64,
@@ -448,6 +450,8 @@ async fn run_controller(
         state.current_art = art_cache.get_cached(&track.thumbnail_url);
         state.position = Duration::ZERO;
         state.buffered_fraction = 0.0;
+        state.stream_format_hint.clear();
+        state.stream_bitrate_kbps = 0;
         state.error_banner = None;
 
         if let Some(smtc_mgr) = smtc.as_mut() {
@@ -469,6 +473,7 @@ async fn run_controller(
             match res_clone.resolve(&vid, quality).await {
                 Ok(resolved) => {
                     let format_hint = resolved.format_hint.clone();
+                    let bitrate_kbps = (resolved.bitrate / 1000) as u32;
                     let re_res_resolver = Arc::clone(&res_clone);
                     let re_resolve: ReResolveFn = Arc::new(move |v: String| {
                         let r = Arc::clone(&re_res_resolver);
@@ -486,6 +491,7 @@ async fn run_controller(
                             gen,
                             source,
                             format_hint,
+                            bitrate_kbps,
                         })
                         .await;
                 }
@@ -696,6 +702,8 @@ async fn run_controller(
                             let _ = audio_cmd_tx.send(AudioCommand::Stop);
                             state.status = PlaybackStatus::Stopped;
                             state.position = Duration::ZERO;
+                            state.stream_format_hint.clear();
+                            state.stream_bitrate_kbps = 0;
                         }
                         publish_state(&ui_state_tx, &state);
                     }
@@ -728,10 +736,13 @@ async fn run_controller(
                     UiCommand::SetVolume(vol) => {
                         let clamped = vol.clamp(0.0, 1.0);
                         state.volume = clamped;
-                        state.is_muted = false;
+                        if clamped > 0.0 {
+                            state.is_muted = false;
+                        }
                         config.volume = clamped;
                         state.config.volume = clamped;
-                        let _ = audio_cmd_tx.send(AudioCommand::SetVolume(clamped));
+                        let effective = if state.is_muted { 0.0 } else { clamped };
+                        let _ = audio_cmd_tx.send(AudioCommand::SetVolume(effective));
                         let _ = config::save_config(&config);
                         publish_state(&ui_state_tx, &state);
                     }
@@ -917,14 +928,18 @@ async fn run_controller(
                             publish_state(&ui_state_tx, &state);
                         }
                     }
-                    ControllerMsg::StreamReady { gen, source, format_hint } => {
+                    ControllerMsg::StreamReady { gen, source, format_hint, bitrate_kbps } => {
                         if load_gen.load(Ordering::SeqCst) == gen {
+                            state.stream_format_hint = format_hint.clone();
+                            state.stream_bitrate_kbps = bitrate_kbps;
                             if let Err(err) = audio_cmd_tx.send(AudioCommand::LoadAndPlay { source, format_hint }) {
                                 error!("Failed to send LoadAndPlay to decoder thread: {err}");
                                 state.status = PlaybackStatus::Stopped;
+                                state.stream_format_hint.clear();
+                                state.stream_bitrate_kbps = 0;
                                 state.error_banner = Some("Audio decoder unavailable".to_string());
-                                publish_state(&ui_state_tx, &state);
                             }
+                            publish_state(&ui_state_tx, &state);
                         } else {
                             debug!("Discarding stale resolved stream (gen {gen})");
                         }
@@ -1010,6 +1025,8 @@ async fn run_controller(
                             } else {
                                 state.status = PlaybackStatus::Stopped;
                                 state.position = Duration::ZERO;
+                                state.stream_format_hint.clear();
+                                state.stream_bitrate_kbps = 0;
                                 if let Some(smtc_mgr) = smtc.as_mut() {
                                     let _ = smtc_mgr.update_playback(PlaybackStatus::Stopped, Some(Duration::ZERO));
                                 }

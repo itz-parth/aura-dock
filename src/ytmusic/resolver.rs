@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use rusty_ytdl::{Video, VideoFormat, VideoOptions, VideoQuality, VideoSearchOptions, choose_format};
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use crate::state::AudioQuality;
@@ -27,6 +28,9 @@ pub struct ResolvedStream {
     pub url: String,
     /// Container extension hint for Symphonia (`"webm"` or `"m4a"`).
     pub format_hint: String,
+    /// Original format metadata reported by the resolver.
+    pub protocol: String,
+    pub ext: String,
     pub content_length: Option<u64>,
     #[allow(dead_code)]
     pub bitrate: u64,
@@ -48,6 +52,7 @@ impl ResolvedStream {
 pub struct StreamResolver {
     prefetched: Arc<Mutex<Option<ResolvedStream>>>,
     in_flight: Arc<Mutex<Option<String>>>,
+    prefetch_notify: Arc<Notify>,
 }
 
 impl StreamResolver {
@@ -57,12 +62,32 @@ impl StreamResolver {
     }
 
     /// Resolves a direct audio stream URL for `video_id`, returning a pre-fetched
-    /// entry if one is already cached and unexpired.
+    /// entry if one is already cached and unexpired, or awaiting an in-flight
+    /// prefetch for the same `video_id` instead of spawning a duplicate `yt-dlp` process.
     pub async fn resolve(&self, video_id: &str, quality: AudioQuality) -> Result<ResolvedStream> {
         if let Some(cached) = self.take_prefetched(video_id) {
             debug!("Using T-15s pre-fetched stream URL for {video_id}");
             return Ok(cached);
         }
+
+        loop {
+            let notified = self.prefetch_notify.notified();
+            let waiting_on_same = self
+                .in_flight
+                .lock()
+                .ok()
+                .is_some_and(|g| g.as_deref() == Some(video_id));
+            if !waiting_on_same {
+                break;
+            }
+            debug!("Awaiting in-flight pre-fetch for {video_id}");
+            notified.await;
+            if let Some(cached) = self.take_prefetched(video_id) {
+                debug!("Using completed in-flight pre-fetch for {video_id}");
+                return Ok(cached);
+            }
+        }
+
         self.resolve_uncached(video_id, quality).await
     }
 
@@ -141,6 +166,8 @@ impl StreamResolver {
             video_id: video_id.to_string(),
             url: selected.url.clone(),
             format_hint,
+            protocol: if selected.url.starts_with("https://") { "https" } else { "http" }.to_string(),
+            ext: selected.mime_type.container.clone(),
             content_length,
             bitrate,
             http_headers: Vec::new(),
@@ -208,6 +235,7 @@ impl StreamResolver {
                     *in_flight = None;
                 }
             }
+            resolver.prefetch_notify.notify_waiters();
         });
     }
 
@@ -249,7 +277,7 @@ fn select_best_audio_format(
 ) -> Option<(VideoFormat, String)> {
     let audio_only: Vec<&VideoFormat> = formats
         .iter()
-        .filter(|f| f.has_audio && !f.has_video && !f.url.is_empty())
+        .filter(|f| f.has_audio && !f.has_video && is_direct_stream_url(&f.url))
         .collect();
 
     let m4a_aac: Vec<&VideoFormat> = audio_only
@@ -288,7 +316,7 @@ fn select_best_audio_format(
     };
     choose_format(formats, &opts)
         .ok()
-        .filter(|fmt| fmt.url.starts_with("http://") || fmt.url.starts_with("https://"))
+        .filter(|fmt| is_direct_stream_url(&fmt.url))
         .map(|fmt| {
             let hint = infer_format_hint(&fmt);
             (fmt, hint)
@@ -350,6 +378,13 @@ fn infer_format_hint(fmt: &VideoFormat) -> String {
     }
 }
 
+fn is_direct_stream_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("http://") || lower.starts_with("https://"))
+        && !lower.contains(".m3u8")
+        && !lower.contains("manifest.googlevideo.com")
+}
+
 /// Locates an executable on `PATH`, or in WinGet's Links/Packages directories on Windows.
 fn find_executable(exe_name: &str, winget_package_prefix: &str) -> std::path::PathBuf {
     use std::path::PathBuf;
@@ -399,8 +434,8 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
 
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
         let format_selector = match quality {
-            AudioQuality::High => "bestaudio[ext=m4a]/140/bestaudio[acodec^=mp4a]/bestaudio",
-            AudioQuality::Normal => "140/bestaudio[ext=m4a][abr<=140]/bestaudio[ext=m4a]/bestaudio",
+            AudioQuality::High => "bestaudio[ext=m4a][protocol=https]/140[protocol=https]/bestaudio[acodec^=mp4a][protocol=https]/bestaudio[protocol=https]",
+            AudioQuality::Normal => "140[protocol=https]/bestaudio[ext=m4a][abr<=140][protocol=https]/bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]",
         };
 
         let ytdlp_path = find_executable("yt-dlp.exe", "yt-dlp.yt-dlp");
@@ -415,7 +450,7 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
             "--no-playlist",
             "--no-warnings",
             "--print",
-            "%(ext)s\t%(abr)s\t%(filesize)s\t%(http_headers.User-Agent)s\t%(http_headers.Referer)s\t%(url)s",
+            "%(protocol)s\t%(ext)s\t%(abr)s\t%(filesize)s\t%(http_headers)j\t%(url)s",
             &watch_url,
         ]);
 
@@ -461,23 +496,17 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
             .ok_or_else(|| anyhow::anyhow!("yt-dlp returned empty output"))?;
 
         let mut parts = line.splitn(6, '\t');
+        let protocol = parts.next().unwrap_or("").trim();
         let ext = parts.next().unwrap_or("m4a").trim();
         let abr_kbps = parts.next().unwrap_or("").trim().parse::<f64>().ok();
         let content_length = parts.next().unwrap_or("").trim().parse::<u64>().ok();
-        let user_agent = parts.next().unwrap_or("").trim();
-        let referer = parts.next().unwrap_or("").trim();
+        let headers_json = parts.next().unwrap_or("").trim();
         let url = parts.next().unwrap_or("").trim();
 
-        let mut http_headers = Vec::new();
-        if !user_agent.is_empty() && user_agent != "NA" {
-            http_headers.push(("User-Agent".to_string(), user_agent.to_string()));
-        }
-        if !referer.is_empty() && referer != "NA" {
-            http_headers.push(("Referer".to_string(), referer.to_string()));
-        }
+        let http_headers = parse_flat_json_headers(headers_json);
 
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            anyhow::bail!("yt-dlp returned invalid URL (len={})", url.len());
+        if !is_direct_stream_url(url) {
+            anyhow::bail!("yt-dlp returned an invalid or manifest URL (len={})", url.len());
         }
 
         let format_hint = if ext.eq_ignore_ascii_case("webm") {
@@ -497,6 +526,8 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
             video_id,
             url: url.to_string(),
             format_hint,
+            protocol: protocol.to_string(),
+            ext: ext.to_string(),
             content_length,
             bitrate,
             http_headers,
@@ -507,9 +538,94 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
     .context("yt-dlp blocking task panicked")?
 }
 
+/// Parses a flat JSON string object (such as `yt-dlp`'s `%(http_headers)j` output) into
+/// `(name, value)` HTTP header pairs, forwarding only `User-Agent`, `Referer`, and `Origin`.
+fn parse_flat_json_headers(json: &str) -> Vec<(String, String)> {
+    let inner = json
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or("");
+    if inner.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let mut headers = Vec::new();
+    let mut chars = inner.chars().peekable();
+
+    let parse_str = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| -> Option<String> {
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() || c == ',' {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if chars.next()? != '"' {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Some(out),
+                '\\' => match chars.next()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => out.push(other),
+                },
+                other => out.push(other),
+            }
+        }
+        None
+    };
+
+    while let Some(key) = parse_str(&mut chars) {
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() || c == ':' {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let Some(value) = parse_str(&mut chars) else {
+            break;
+        };
+        let allowed = key.eq_ignore_ascii_case("user-agent")
+            || key.eq_ignore_ascii_case("referer")
+            || key.eq_ignore_ascii_case("origin");
+        if allowed && !value.is_empty() {
+            headers.push((key, value));
+        }
+    }
+
+    headers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_manifest_urls() {
+        assert!(is_direct_stream_url("https://example.com/audio?itag=140"));
+        assert!(!is_direct_stream_url("https://example.com/audio.M3U8?x=1"));
+        assert!(!is_direct_stream_url("https://manifest.googlevideo.com/path"));
+        assert!(!is_direct_stream_url("file:///audio.m4a"));
+    }
+
+    #[test]
+    fn parse_flat_json_headers_extracts_ytdlp_headers() {
+        let raw = r#"{"User-Agent": "Mozilla/5.0 (Windows NT 10.0)", "Referer": "https://music.youtube.com/", "Origin": "https://music.youtube.com", "Accept": "text/html,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9", "Range": "bytes=0-1", "Host": "example.com", "Sec-Fetch-Mode": "navigate"}"#;
+        let parsed = parse_flat_json_headers(raw);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], ("User-Agent".to_string(), "Mozilla/5.0 (Windows NT 10.0)".to_string()));
+        assert_eq!(parsed[1], ("Referer".to_string(), "https://music.youtube.com/".to_string()));
+        assert_eq!(parsed[2], ("Origin".to_string(), "https://music.youtube.com".to_string()));
+    }
 
     #[test]
     fn prefetch_trigger_respects_15s_window() {

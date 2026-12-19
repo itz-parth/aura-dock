@@ -100,6 +100,14 @@ pub fn compute_pill_rect(
     Rect::new(x, y, x + width, y + height)
 }
 
+/// Returns `true` if `taskbar_rect` overlaps `monitor_rect` by at least `min_overlap_px`
+/// on both axes. Used to detect when a Windows auto-hide taskbar slides off-screen.
+pub fn taskbar_intersects_monitor(taskbar_rect: Rect, monitor_rect: Rect, min_overlap_px: i32) -> bool {
+    let overlap_x = taskbar_rect.right.min(monitor_rect.right) - taskbar_rect.left.max(monitor_rect.left);
+    let overlap_y = taskbar_rect.bottom.min(monitor_rect.bottom) - taskbar_rect.top.max(monitor_rect.top);
+    overlap_x >= min_overlap_px && overlap_y >= min_overlap_px
+}
+
 /// Shared flags between the Win32 WndProc hook for the taskbar pill and the Slint UI controller.
 #[derive(Debug, Default)]
 pub struct PillSharedState {
@@ -201,6 +209,34 @@ mod win32 {
                 return None;
             }
             Some(rc.left)
+        }
+    }
+
+    /// Returns `true` when `Shell_TrayWnd` is visible and overlaps the primary monitor
+    /// (returns `false` when an auto-hide taskbar has slid off-screen).
+    fn is_taskbar_on_screen() -> bool {
+        let class_name = wide_null("Shell_TrayWnd");
+        // SAFETY: Win32 read-only window/monitor queries on the UI thread.
+        unsafe {
+            let Ok(tray) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) else {
+                return false;
+            };
+            if tray.0.is_null() || !IsWindowVisible(tray).as_bool() {
+                return false;
+            }
+            let mut tb_rc = RECT::default();
+            if GetWindowRect(tray, &mut tb_rc).is_err() {
+                return false;
+            }
+            let hmon = MonitorFromWindow(tray, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+                return false;
+            }
+            taskbar_intersects_monitor(tb_rc.into(), info.rcMonitor.into(), 4)
         }
     }
 
@@ -531,13 +567,18 @@ mod win32 {
             }
 
             let fullscreen = is_fullscreen_active();
-            if fullscreen {
+            let taskbar_shown = is_taskbar_on_screen();
+            if fullscreen || !taskbar_shown {
                 if self.is_visible() {
                     self.hide();
                     if let Ok(mut guard) = self.shared.lock() {
-                        guard.is_hidden_for_fullscreen = true;
+                        guard.is_hidden_for_fullscreen = fullscreen;
                     }
-                    debug!("Taskbar pill auto-hidden for fullscreen app");
+                    if fullscreen {
+                        debug!("Taskbar pill auto-hidden for fullscreen app");
+                    } else {
+                        debug!("Taskbar pill auto-hidden because taskbar is off-screen");
+                    }
                 }
             } else {
                 let was_fs = self
@@ -675,5 +716,16 @@ mod tests {
         assert_eq!(rc.height(), 36);
         assert_eq!(rc.top, 1044);
         assert_eq!(rc.bottom, 1080);
+    }
+
+    #[test]
+    fn taskbar_intersects_monitor_detects_auto_hide_offscreen() {
+        let mon = Rect::new(0, 0, 1920, 1080);
+        // Normal docked taskbar
+        assert!(taskbar_intersects_monitor(Rect::new(0, 1032, 1920, 1080), mon, 4));
+        // Auto-hide taskbar slid off bottom edge leaving 2px sliver
+        assert!(!taskbar_intersects_monitor(Rect::new(0, 1078, 1920, 1126), mon, 4));
+        // Completely off-screen
+        assert!(!taskbar_intersects_monitor(Rect::new(0, 1080, 1920, 1128), mon, 4));
     }
 }

@@ -147,6 +147,26 @@ struct SharedStream {
     cv: Condvar,
     seek_notify: Notify,
     buffered_bits: Arc<AtomicU32>,
+    last_error: Arc<Mutex<Option<String>>>,
+    probe: Mutex<ProbeDiagnostics>,
+}
+
+struct ProbeDiagnostics {
+    protocol: String,
+    ext: String,
+    content_type: Option<String>,
+    prefix: Vec<u8>,
+}
+
+impl ProbeDiagnostics {
+    fn new(stream: &ResolvedStream) -> Self {
+        Self {
+            protocol: stream.protocol.clone(),
+            ext: stream.ext.clone(),
+            content_type: None,
+            prefix: Vec::new(),
+        }
+    }
 }
 
 impl SharedStream {
@@ -199,6 +219,8 @@ impl HttpRangeMediaSource {
             cv: Condvar::new(),
             seek_notify: Notify::new(),
             buffered_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            last_error: Arc::new(Mutex::new(None)),
+            probe: Mutex::new(ProbeDiagnostics::new(&initial_stream)),
         });
 
         let fetcher_shared = Arc::clone(&shared);
@@ -261,9 +283,32 @@ pub struct StreamStats {
 
 #[allow(dead_code)]
 impl StreamStats {
+    /// Logs the initial HTTP response details when the decoder cannot identify the stream.
+    pub fn log_probe_failure(&self, error: &dyn std::fmt::Display) {
+        if let Ok(probe) = self.shared.probe.lock() {
+            warn!(
+                protocol = %probe.protocol,
+                ext = %probe.ext,
+                content_type = ?probe.content_type,
+                first_16_bytes = ?probe.prefix,
+                "Stream probe failed: {error}"
+            );
+        }
+    }
+
     /// Returns the fraction (0.0..=1.0) of the stream buffered ahead of the read cursor.
     pub fn buffered_fraction(&self) -> f32 {
         f32::from_bits(self.shared.buffered_bits.load(Ordering::Relaxed))
+    }
+
+    /// Takes and clears the last fatal stream error, if any, so the decoder thread can
+    /// surface the underlying HTTP/network failure instead of a generic Symphonia probe error.
+    pub fn take_error(&self) -> Option<String> {
+        self.shared
+            .last_error
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 }
 
@@ -370,6 +415,9 @@ impl Seek for HttpRangeMediaSource {
         state.read_offset = target;
         state.eof = state.total_len.is_some_and(|total| target >= total);
         state.error = None;
+        if let Ok(mut err_guard) = self.shared.last_error.lock() {
+            *err_guard = None;
+        }
         self.shared.sync_buffered_fraction(&state);
 
         self.shared.cv.notify_all();
@@ -437,14 +485,14 @@ async fn run_fetcher(
             Some(total) if total > 0 => (fetch_offset + CHUNK_SIZE as u64 - 1).min(total - 1),
             _ => fetch_offset + CHUNK_SIZE as u64 - 1,
         };
-        let range_header = format!("bytes={fetch_offset}-{range_end}");
 
         let fetch_fut = fetch_range_chunk(
             &shared,
             &client,
             &current_url,
             &current_headers,
-            &range_header,
+            fetch_offset,
+            range_end,
             generation,
         );
         let result = tokio::select! {
@@ -493,6 +541,9 @@ async fn run_fetcher(
                     match (resolver_fn)(video_id.clone()).await {
                         Ok(new_stream) => {
                             debug!("Re-resolved stream URL for {video_id}");
+                            if let Ok(mut probe) = shared.probe.lock() {
+                                *probe = ProbeDiagnostics::new(&new_stream);
+                            }
                             current_url = new_stream.url;
                             current_headers = new_stream.http_headers;
                             retries = 0;
@@ -526,6 +577,9 @@ async fn run_fetcher(
                         if let Some(ref resolver_fn) = re_resolve {
                             re_resolves += 1;
                             if let Ok(new_stream) = (resolver_fn)(video_id.clone()).await {
+                                if let Ok(mut probe) = shared.probe.lock() {
+                                    *probe = ProbeDiagnostics::new(&new_stream);
+                                }
                                 current_url = new_stream.url;
                                 current_headers = new_stream.http_headers;
                                 retries = 0;
@@ -583,7 +637,8 @@ async fn fetch_range_chunk(
     client: &Client,
     url: &str,
     headers: &[(String, String)],
-    range_header: &str,
+    fetch_offset: u64,
+    range_end: u64,
     generation: u64,
 ) -> std::result::Result<ChunkOutcome, FetchError> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -592,12 +647,15 @@ async fn fetch_range_chunk(
             url.len()
         )));
     }
-    let mut req = client.get(url);
+    let (request_url, range_header) = build_range_request(url, fetch_offset, range_end);
+    let mut req = client.get(&request_url);
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
+    if let Some(rh) = range_header {
+        req = req.header(reqwest::header::RANGE, rh);
+    }
     let response = req
-        .header(reqwest::header::RANGE, range_header)
         .send()
         .await
         .map_err(|e| {
@@ -609,6 +667,35 @@ async fn fetch_range_chunk(
         })?;
 
     let status = response.status();
+    if fetch_offset == 0 {
+        if let Ok(mut probe) = shared.probe.lock() {
+            probe.content_type = response.headers().get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()).map(str::to_owned);
+            probe.prefix.clear();
+        }
+    }
+    // Preserve the response prefix for diagnostics even when the server returns an error.
+    if fetch_offset == 0 && !status.is_success() {
+        let mut body = response.bytes_stream();
+        while let Some(Ok(chunk)) = body.next().await {
+            if let Ok(mut probe) = shared.probe.lock() {
+                let remaining = 16usize.saturating_sub(probe.prefix.len());
+                probe.prefix.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+                if probe.prefix.len() >= 16 {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        return if status == StatusCode::FORBIDDEN || status == StatusCode::GONE {
+            Err(FetchError::ExpiredUrl(status))
+        } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            Ok(ChunkOutcome::Completed { total_bytes: None, reached_eof: true })
+        } else {
+            Err(FetchError::Transient(format!("Unexpected HTTP status: {status}")))
+        };
+    }
     if status == StatusCode::FORBIDDEN || status == StatusCode::GONE {
         return Err(FetchError::ExpiredUrl(status));
     }
@@ -636,6 +723,12 @@ async fn fetch_range_chunk(
         let chunk = item.map_err(|e| FetchError::Transient(format!("Stream read error: {e}")))?;
         if chunk.is_empty() {
             continue;
+        }
+        if fetch_offset == 0 {
+            if let Ok(mut probe) = shared.probe.lock() {
+                let remaining = 16usize.saturating_sub(probe.prefix.len());
+                probe.prefix.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+            }
         }
         received_any = true;
 
@@ -678,11 +771,39 @@ async fn fetch_range_chunk(
 }
 
 fn set_fatal_error(shared: &Arc<SharedStream>, generation: u64, msg: String) {
+    if let Ok(mut err_guard) = shared.last_error.lock() {
+        *err_guard = Some(msg.clone());
+    }
     if let Ok(mut state) = shared.state.lock() {
         if state.generation == generation {
             state.error = Some(msg);
             shared.cv.notify_all();
         }
+    }
+}
+
+/// Builds `(request_url, optional_range_header)` for a byte-range chunk.
+///
+/// For `googlevideo.com` CDN URLs, YouTube expects `?range={start}-{end}` as a query
+/// parameter rather than an HTTP `Range:` header. Non-GoogleVideo URLs use standard `Range:`.
+fn build_range_request(url: &str, fetch_offset: u64, range_end: u64) -> (String, Option<String>) {
+    let host_part = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(&['/', '?'][..])
+        .next()
+        .unwrap_or("");
+    if host_part.eq_ignore_ascii_case("googlevideo.com")
+        || host_part.to_ascii_lowercase().ends_with(".googlevideo.com")
+    {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        (format!("{url}{sep}range={fetch_offset}-{range_end}"), None)
+    } else {
+        (
+            url.to_string(),
+            Some(format!("bytes={fetch_offset}-{range_end}")),
+        )
     }
 }
 
@@ -733,5 +854,23 @@ mod tests {
         );
         assert_eq!(parse_content_range_total(Some("bytes 0-100/*")), None);
         assert_eq!(parse_content_range_total(None), None);
+    }
+
+    #[test]
+    fn build_range_request_uses_query_param_for_googlevideo() {
+        let (url, hdr) = build_range_request(
+            "https://rr3---sn-abc.googlevideo.com/videoplayback?expire=123&itag=140",
+            0,
+            262143,
+        );
+        assert_eq!(
+            url,
+            "https://rr3---sn-abc.googlevideo.com/videoplayback?expire=123&itag=140&range=0-262143"
+        );
+        assert!(hdr.is_none());
+
+        let (url2, hdr2) = build_range_request("https://cdn.example.com/audio.m4a", 1024, 2047);
+        assert_eq!(url2, "https://cdn.example.com/audio.m4a");
+        assert_eq!(hdr2.as_deref(), Some("bytes=1024-2047"));
     }
 }

@@ -79,6 +79,37 @@ pub fn adjust_volume_by_scroll(current: f32, delta_y: f32) -> f32 {
     (current + step).clamp(0.0, 1.0)
 }
 
+/// Formats a sample rate in Hz (e.g. `44100` -> `"44.1 kHz"`, `48000` -> `"48 kHz"`).
+pub fn format_sample_rate(hz: u32) -> String {
+    if hz == 0 {
+        return String::new();
+    }
+    if hz.is_multiple_of(1000) {
+        format!("{} kHz", hz / 1000)
+    } else {
+        let s = format!("{:.1}", hz as f32 / 1000.0);
+        format!("{} kHz", s.trim_end_matches('0').trim_end_matches('.'))
+    }
+}
+
+/// Formats the live stream quality badge (e.g. `"M4A • 128 kbps"` or fallback `"High Quality"`).
+pub fn format_quality_label(
+    format_hint: &str,
+    bitrate_kbps: u32,
+    quality: AudioQuality,
+) -> String {
+    let fmt = format_hint.trim().to_uppercase();
+    match (fmt.is_empty(), bitrate_kbps > 0) {
+        (false, true) => format!("{fmt} • {bitrate_kbps} kbps"),
+        (false, false) => fmt,
+        (true, true) => format!("{bitrate_kbps} kbps"),
+        (true, false) => match quality {
+            AudioQuality::Normal => "Normal Quality".to_string(),
+            AudioQuality::High => "High Quality".to_string(),
+        },
+    }
+}
+
 struct UiCache {
     config: AppConfig,
     position: Duration,
@@ -527,20 +558,34 @@ fn wire_callbacks(
 
     let tx = cmd_tx.clone();
     let cache_c = Rc::clone(cache);
+    let win_weak = window.as_weak();
     window.on_volume_changed(move |vol| {
         let clamped = vol.clamp(0.0, 1.0);
         cache_c.borrow_mut().volume = clamped;
+        if let Some(w) = win_weak.upgrade() {
+            w.set_volume(clamped);
+            if clamped > 0.0 {
+                w.set_is_muted(false);
+            }
+        }
         let _ = tx.try_send(UiCommand::SetVolume(clamped));
     });
 
     let tx = cmd_tx.clone();
     let cache_c = Rc::clone(cache);
+    let win_weak = window.as_weak();
     window.on_volume_scroll(move |delta| {
         let new_vol = {
             let mut c = cache_c.borrow_mut();
             c.volume = adjust_volume_by_scroll(c.volume, delta);
             c.volume
         };
+        if let Some(w) = win_weak.upgrade() {
+            w.set_volume(new_vol);
+            if new_vol > 0.0 {
+                w.set_is_muted(false);
+            }
+        }
         let _ = tx.try_send(UiCommand::SetVolume(new_vol));
     });
 
@@ -690,7 +735,10 @@ fn wire_callbacks(
 
     let tx = cmd_tx.clone();
     window.on_save_cookies(move |cookies| {
-        let _ = tx.try_send(UiCommand::SaveAuthCookies(cookies.to_string()));
+        let trimmed = cookies.trim();
+        if !trimmed.is_empty() {
+            let _ = tx.try_send(UiCommand::SaveAuthCookies(trimmed.to_string()));
+        }
     });
 
     let tx = cmd_tx.clone();
@@ -748,12 +796,19 @@ fn wire_callbacks(
 
     let tx = cmd_tx.clone();
     let cache_c = Rc::clone(cache);
+    let win_weak = window.as_weak();
     pill.on_volume_scroll(move |delta| {
         let new_vol = {
             let mut c = cache_c.borrow_mut();
             c.volume = adjust_volume_by_scroll(c.volume, delta);
             c.volume
         };
+        if let Some(w) = win_weak.upgrade() {
+            w.set_volume(new_vol);
+            if new_vol > 0.0 {
+                w.set_is_muted(false);
+            }
+        }
         let _ = tx.try_send(UiCommand::SetVolume(new_vol));
     });
 }
@@ -783,6 +838,12 @@ fn apply_state_to_windows(
         pill.set_track_label(label.into());
         let time_text = format!("{} / {}", format_duration(state.position), dur_text);
         pill.set_time_text(time_text.into());
+        let progress = if track.duration.is_zero() {
+            0.0
+        } else {
+            (state.position.as_secs_f32() / track.duration.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        pill.set_progress_fraction(progress);
     } else {
         cache.duration = Duration::ZERO;
         window.set_has_current_track(false);
@@ -794,6 +855,7 @@ fn apply_state_to_windows(
 
         pill.set_track_label("".into());
         pill.set_time_text("".into());
+        pill.set_progress_fraction(0.0);
     }
 
     // Current album art (only re-upload when Arc pointer changes)
@@ -878,7 +940,15 @@ fn apply_state_to_windows(
     });
 
     window.set_output_device_name(state.output_device_name.as_str().into());
-    window.set_output_sample_rate_hz(state.output_sample_rate_hz as i32);
+    window.set_sample_rate_text(format_sample_rate(state.output_sample_rate_hz).into());
+    window.set_quality_label(
+        format_quality_label(
+            &state.stream_format_hint,
+            state.stream_bitrate_kbps,
+            state.config.audio_quality,
+        )
+        .into(),
+    );
 
     window.set_is_searching(state.is_searching);
     window.set_search_mode(match state.search_mode {
@@ -887,13 +957,9 @@ fn apply_state_to_windows(
     });
 
     let art_dirty = cache.search_art_len != state.search_art.len();
+    let art_map = build_art_lookup(state);
     if cache.search_results != state.search_results || art_dirty {
         cache.search_results = state.search_results.clone();
-        let art_map: HashMap<&str, &AlbumArtRgba> = state
-            .search_art
-            .iter()
-            .map(|(url, art)| (url.as_str(), art))
-            .collect();
         let items: Vec<TrackItem> = state
             .search_results
             .iter()
@@ -904,11 +970,6 @@ fn apply_state_to_windows(
 
     if cache.playlist_results != state.playlist_results || art_dirty {
         cache.playlist_results = state.playlist_results.clone();
-        let art_map: HashMap<&str, &AlbumArtRgba> = state
-            .search_art
-            .iter()
-            .map(|(url, art)| (url.as_str(), art))
-            .collect();
         let items: Vec<PlaylistItem> = state
             .playlist_results
             .iter()
@@ -918,12 +979,12 @@ fn apply_state_to_windows(
     }
     cache.search_art_len = state.search_art.len();
 
-    if cache.queue != state.queue {
+    if cache.queue != state.queue || art_dirty {
         cache.queue = state.queue.clone();
         let items: Vec<TrackItem> = state
             .queue
             .iter()
-            .map(|t| to_track_item(t, None))
+            .map(|t| to_track_item(t, art_map.get(t.thumbnail_url.as_str()).copied()))
             .collect();
         window.set_queue(ModelRc::new(VecModel::from(items)));
     }
@@ -942,6 +1003,25 @@ fn apply_state_to_windows(
     });
     window.set_has_auth_cookies(state.has_auth_cookies);
     window.set_error_banner(state.error_banner.as_deref().unwrap_or("").into());
+}
+
+fn build_art_lookup(state: &UiState) -> HashMap<&str, &AlbumArtRgba> {
+    let mut map: HashMap<&str, &AlbumArtRgba> = state
+        .search_art
+        .iter()
+        .map(|(url, art)| (url.as_str(), art))
+        .collect();
+    if let (Some(track), Some(art)) = (&state.current_track, &state.current_art) {
+        if !track.thumbnail_url.is_empty() {
+            map.insert(track.thumbnail_url.as_str(), art);
+        }
+    }
+    if let (Some(track), Some(art)) = (&state.up_next_track, &state.up_next_art) {
+        if !track.thumbnail_url.is_empty() {
+            map.insert(track.thumbnail_url.as_str(), art);
+        }
+    }
+    map
 }
 
 fn rgba_to_slint_image(art: &AlbumArtRgba) -> Image {
@@ -1034,5 +1114,33 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(0)), "0:00");
         assert_eq!(format_duration(Duration::from_secs(65)), "1:05");
         assert_eq!(format_duration(Duration::from_secs(242)), "4:02");
+    }
+
+    #[test]
+    fn format_sample_rate_handles_decimal_and_integer_khz() {
+        assert_eq!(format_sample_rate(0), "");
+        assert_eq!(format_sample_rate(44100), "44.1 kHz");
+        assert_eq!(format_sample_rate(48000), "48 kHz");
+        assert_eq!(format_sample_rate(96000), "96 kHz");
+    }
+
+    #[test]
+    fn format_quality_label_prefers_live_stream_telemetry() {
+        assert_eq!(
+            format_quality_label("m4a", 128, AudioQuality::High),
+            "M4A • 128 kbps"
+        );
+        assert_eq!(
+            format_quality_label("webm", 0, AudioQuality::High),
+            "WEBM"
+        );
+        assert_eq!(
+            format_quality_label("", 0, AudioQuality::Normal),
+            "Normal Quality"
+        );
+        assert_eq!(
+            format_quality_label("", 0, AudioQuality::High),
+            "High Quality"
+        );
     }
 }

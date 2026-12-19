@@ -1,8 +1,26 @@
 # Aura-Dock
 
+[![Rust](https://img.shields.io/badge/rust-1.82+-orange.svg?style=flat-square)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/platform/windows-11-lightgray.svg?style=flat-square)](https://www.microsoft.com/windows)
+[![License](https://img.shields.io/badge/license-Unspecified-lightgrey.svg?style=flat-square)](LICENSE)
+
 A lightweight, native Windows 11 YouTube Music taskbar widget and flyout player built in Rust with **Slint** (software renderer), **Symphonia**, **CPAL (WASAPI)**, and **yt-dlp**.
 
 Click the compact **taskbar pill** on the left side of the Windows 11 taskbar (or the system tray icon) to open a glassmorphic flyout with full playback controls, YouTube Music search, playlists, queue management, and OS media integration.
+
+---
+
+## Table of Contents
+
+- [Features](#features)
+- [Architecture](#architecture)
+- [Prerequisites](#prerequisites)
+- [Build & Run](#build--run)
+- [Configuration, Auth & Logs](#configuration-auth--logs)
+- [Project Layout](#project-layout)
+- [Troubleshooting](#troubleshooting)
+- [Contributing](#contributing)
+- [License](#license)
 
 ---
 
@@ -142,3 +160,26 @@ cargo build --release
 - **Taskbar pill not visible:** Verify **Show Taskbar Pill** is enabled in Settings (or the system tray menu). If Windows taskbar auto-hide is enabled or you use multiple monitors, the pill docks to the primary `Shell_TrayWnd`.
 - **`Failed to resolve stream` error:** Verify `yt-dlp` is installed (`yt-dlp --version`). Aura-Dock automatically checks `PATH`, `%LOCALAPPDATA%\Microsoft\WinGet\Links`, and `%LOCALAPPDATA%\Microsoft\WinGet\Packages\`. For region/bot-gated tracks or private playlists, import YouTube Music browser cookies in **Settings**.
 - **Debugging startup or playback issues:** Check the latest log file in `%LOCALAPPDATA%\ytm-widget\logs\`.
+
+---
+
+## Contributing
+
+Aura-Dock is a Windows-only Rust application. Contributions are welcome — please open an issue to discuss proposed changes before submitting a pull request.
+
+### Development workflow
+
+1. Fork the repository and create a feature branch from `main`.
+2. Install the prerequisites (Rust, VS Build Tools with VCTools, yt-dlp).
+3. Run `cargo check` and `cargo clippy --all-targets -- -D warnings` to type-check and lint.
+4. Run `cargo test` to execute the unit tests.
+5. Build with `cargo build --release` and run `.\target\release\rust-ytm-widget.exe` to verify.
+6. Commit your changes and open a pull request against `main`.
+
+Please match the existing code style (Rust 2021 edition, clippy-clean with `-D warnings`) and keep Windows-specific code behind `#[cfg(windows)]` where applicable.
+
+---
+
+## License
+
+This project does not currently include a `LICENSE` file. Unless a license is added, all rights are reserved and the source may not be reused without permission.

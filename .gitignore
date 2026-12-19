@@ -3,5 +3,6 @@
 *.log
 auth.bin
 config.toml
+report.md
 .DS_Store
 Thumbs.db

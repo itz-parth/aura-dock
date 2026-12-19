@@ -16,12 +16,16 @@ export component MainWindow inherits Window {
 
     // Theme binding
     in property <bool> is-dark: true;
+    init => {
+        Theme.is-dark = root.is-dark;
+    }
     changed is-dark => {
         Theme.is-dark = root.is-dark;
     }
 
     // Active tab: 0=NowPlaying, 1=Search, 2=Queue, 3=Settings
     in-out property <int> active-tab: 0;
+    in-out property <string> search-query-text: "";
     in property <string> error-banner: "";
     in property <string> status-subtitle: "YouTube Music • Streaming";
 
@@ -43,10 +47,11 @@ export component MainWindow inherits Window {
     in property <bool> shuffle: false;
     in property <int> repeat-mode: 0;
     in property <float> wave-phase: 0.0;
+    in property <string> quality-label: "High Quality";
 
     // Output telemetry
     in property <string> output-device-name: "";
-    in property <int> output-sample-rate-hz: 0;
+    in property <string> sample-rate-text: "";
 
     // Up Next peek
     in property <bool> has-up-next: false;
@@ -98,428 +103,472 @@ export component MainWindow inherits Window {
     callback clear-cookies();
     callback dismiss-error();
 
-    Rectangle {
+    FocusScope {
         width: 100%;
         height: 100%;
-        border-radius: 12px;
-        background: Theme.bg-surface;
-        border-width: 1px;
-        border-color: Theme.border;
 
-        VerticalLayout {
-            padding: 12px;
-            spacing: 8px;
+        key-pressed(event) => {
+            if (event.text == " ") {
+                root.toggle-play-pause();
+                return accept;
+            }
+            if (event.text == Key.LeftArrow) {
+                root.seek-relative(-10.0);
+                return accept;
+            }
+            if (event.text == Key.RightArrow) {
+                root.seek-relative(10.0);
+                return accept;
+            }
+            if (event.text == Key.UpArrow) {
+                root.volume-scroll(1.0);
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                root.volume-scroll(-1.0);
+                return accept;
+            }
+            if (event.modifiers.control && (event.text == "f" || event.text == "F")) {
+                root.active-tab = 1;
+                return accept;
+            }
+            if (event.text == Key.Escape) {
+                root.hide-flyout();
+                return accept;
+            }
+            return reject;
+        }
 
-            // Top Header: Glowing Aura-Dock mark + status + Hide/Close
-            HorizontalLayout {
-                height: 36px;
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            border-radius: 12px;
+            background: Theme.bg-surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            VerticalLayout {
+                padding: 12px;
                 spacing: 8px;
 
-                // Glowing Aura-Dock waveform mark
-                Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 8px;
-                    background: Theme.bg-card;
-                    border-width: 1px;
-                    border-color: Theme.border;
-
-                    HorizontalLayout {
-                        alignment: center;
-                        spacing: 2px;
-
-                        Rectangle {
-                            width: 3px;
-                            height: 8px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 1.5px;
-                            background: Theme.accent-gradient-diag;
-                        }
-                        Rectangle {
-                            width: 3px;
-                            height: 15px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 1.5px;
-                            background: Theme.accent-gradient-diag;
-                        }
-                        Rectangle {
-                            width: 3px;
-                            height: 10px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 1.5px;
-                            background: Theme.accent-gradient-diag;
-                        }
-                    }
-                }
-
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    spacing: 1px;
-
-                    Text {
-                        text: "Aura-Dock";
-                        color: Theme.text-primary;
-                        font-size: 13.5px;
-                        font-weight: 700;
-                    }
-                    Text {
-                        text: root.playback-status == 1 ? "Buffering..." : root.status-subtitle;
-                        color: root.playback-status == 1 ? Theme.accent-cyan : Theme.text-muted;
-                        font-size: 10px;
-                        overflow: elide;
-                    }
-                }
-
-                // Hide (-) button
-                Rectangle {
-                    width: 26px;
-                    height: 26px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 6px;
-                    background: min-ta.has-hover ? Theme.bg-card-hover : transparent;
-
-                    min-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.hide-flyout(); }
-                    }
-
-                    Text {
-                        text: "—";
-                        color: Theme.text-secondary;
-                        font-size: 11px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-
-                // Close (✕) button (hides flyout, never exits)
-                Rectangle {
-                    width: 26px;
-                    height: 26px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 6px;
-                    background: cls-ta.has-hover ? Theme.danger-bg : transparent;
-
-                    cls-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.hide-flyout(); }
-                    }
-
-                    Text {
-                        text: "✕";
-                        color: cls-ta.has-hover ? Theme.danger : Theme.text-secondary;
-                        font-size: 11px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-
-            // Tab Bar with Cyan-to-Purple Gradient Active Indicator
-            HorizontalLayout {
-                height: 32px;
-                spacing: 4px;
-
-                for tab in [
-                    { id: 0, label: "Now Playing" },
-                    { id: 1, label: "Search" },
-                    { id: 2, label: "Queue" },
-                    { id: 3, label: "Settings" },
-                ]: Rectangle {
-                    horizontal-stretch: 1;
-                    border-radius: 7px;
-                    background: root.active-tab == tab.id ? Theme.bg-card-hover : (tab-ta.has-hover ? Theme.bg-card : transparent);
-
-                    tab-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.active-tab = tab.id; }
-                    }
-
-                    Text {
-                        text: tab.label;
-                        color: root.active-tab == tab.id ? Theme.text-primary : Theme.text-secondary;
-                        font-size: 11.5px;
-                        font-weight: root.active-tab == tab.id ? 700 : 500;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    if root.active-tab == tab.id: Rectangle {
-                        x: 8px;
-                        y: parent.height - 2.5px;
-                        width: parent.width - 16px;
-                        height: 2.5px;
-                        border-radius: 1.25px;
-                        background: Theme.accent-gradient;
-                    }
-                }
-            }
-
-            // Dismissible Error Banner
-            if root.error-banner != "": Rectangle {
-                height: 28px;
-                border-radius: 8px;
-                background: Theme.danger-bg;
-                border-width: 1px;
-                border-color: Theme.danger;
-
+                // Top Header: Glowing Aura-Dock mark + status + single Hide-to-tray button
                 HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 6px;
-                    spacing: 6px;
-                    Text {
-                        text: root.error-banner;
-                        color: Theme.text-primary;
-                        font-size: 11px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        horizontal-stretch: 1;
+                    height: 36px;
+                    spacing: 8px;
+
+                    // Glowing Aura-Dock waveform mark
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 8px;
+                        background: Theme.bg-card;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 2px;
+
+                            Rectangle {
+                                width: 3px;
+                                height: 8px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 1.5px;
+                                background: Theme.accent-gradient-diag;
+                            }
+                            Rectangle {
+                                width: 3px;
+                                height: 15px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 1.5px;
+                                background: Theme.accent-gradient-diag;
+                            }
+                            Rectangle {
+                                width: 3px;
+                                height: 10px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 1.5px;
+                                background: Theme.accent-gradient-diag;
+                            }
+                        }
                     }
-                    TouchArea {
-                        width: 22px;
-                        mouse-cursor: pointer;
-                        clicked => { root.dismiss-error(); }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 1px;
+
                         Text {
-                            text: "✕";
+                            text: "Aura-Dock";
                             color: Theme.text-primary;
-                            font-size: 11px;
+                            font-size: 13.5px;
+                            font-weight: 700;
+                        }
+                        Text {
+                            text: root.playback-status == 1 ? "Buffering..." : root.status-subtitle;
+                            color: root.playback-status == 1 ? Theme.accent-cyan : Theme.text-muted;
+                            font-size: 10px;
+                            overflow: elide;
+                        }
+                    }
+
+                    // Single Hide-to-tray close button (hides flyout, never exits)
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 7px;
+                        background: cls-ta.has-hover ? Theme.danger-bg : transparent;
+
+                        cls-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.hide-flyout(); }
+                        }
+
+                        Path {
+                            width: 13px;
+                            height: 13px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            fill: cls-ta.has-hover ? Theme.danger : Theme.text-secondary;
+                            commands: "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41z";
+                        }
+                    }
+                }
+
+                // Tab Bar with Cyan-to-Purple Gradient Active Indicator
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 4px;
+
+                    for tab in [
+                        { id: 0, label: "Now Playing" },
+                        { id: 1, label: "Search" },
+                        { id: 2, label: "Queue" },
+                        { id: 3, label: "Settings" },
+                    ]: Rectangle {
+                        horizontal-stretch: 1;
+                        border-radius: 7px;
+                        background: root.active-tab == tab.id ? Theme.bg-card-hover : (tab-ta.has-hover ? Theme.bg-card : transparent);
+
+                        tab-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.active-tab = tab.id; }
+                        }
+
+                        Text {
+                            text: tab.label;
+                            color: root.active-tab == tab.id ? Theme.text-primary : Theme.text-secondary;
+                            font-size: 11.5px;
+                            font-weight: root.active-tab == tab.id ? 700 : 500;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
+
+                        if root.active-tab == tab.id: Rectangle {
+                            x: 8px;
+                            y: parent.height - 2.5px;
+                            width: parent.width - 16px;
+                            height: 2.5px;
+                            border-radius: 1.25px;
+                            background: Theme.accent-gradient;
+                        }
                     }
                 }
-            }
 
-            // Active View
-            if root.active-tab == 0: NowPlayingView {
-                vertical-stretch: 1;
-                title: root.track-title;
-                artist: root.track-artist;
-                album: root.track-album;
-                album-art: root.album-art;
-                has-album-art: root.has-album-art;
-                playback-status: root.playback-status;
-                position-secs: root.position-secs;
-                duration-secs: root.duration-secs;
-                buffered-fraction: root.buffered-fraction;
-                position-text: root.position-text;
-                duration-text: root.duration-text;
-                volume: root.volume;
-                is-muted: root.is-muted;
-                shuffle: root.shuffle;
-                repeat-mode: root.repeat-mode;
-                audio-quality: root.audio-quality;
-                output-device-name: root.output-device-name;
-                wave-phase: root.wave-phase;
-                has-up-next: root.has-up-next;
-                up-next-title: root.up-next-title;
-                up-next-artist: root.up-next-artist;
-                up-next-art: root.up-next-art;
-                has-up-next-art: root.has-up-next-art;
+                // Dismissible Error Banner
+                if root.error-banner != "": Rectangle {
+                    height: 28px;
+                    border-radius: 8px;
+                    background: Theme.danger-bg;
+                    border-width: 1px;
+                    border-color: Theme.danger;
 
-                toggle-play-pause => { root.toggle-play-pause(); }
-                next-clicked => { root.next-clicked(); }
-                previous-clicked => { root.previous-clicked(); }
-                seek-requested(s) => { root.seek-requested(s); }
-                seek-relative(d) => { root.seek-relative(d); }
-                volume-changed(v) => { root.volume-changed(v); }
-                volume-scroll(d) => { root.volume-scroll(d); }
-                toggle-mute => { root.toggle-mute(); }
-                toggle-shuffle => { root.toggle-shuffle(); }
-                cycle-repeat => { root.cycle-repeat(); }
-                open-queue => { root.active-tab = 2; }
-            }
-
-            if root.active-tab == 1: SearchView {
-                vertical-stretch: 1;
-                results: root.search-results;
-                playlist-results: root.playlist-results;
-                search-mode: root.search-mode;
-                is-searching: root.is-searching;
-
-                search-submitted(q, m) => { root.search-submitted(q, m); }
-                set-search-mode(m) => { root.set-search-mode(m); }
-                play-track(idx) => {
-                    root.play-search-track(idx);
-                    root.active-tab = 0;
-                }
-                enqueue-track(idx) => { root.enqueue-search-track(idx); }
-                open-playlist(id) => {
-                    root.open-playlist(id);
-                    root.active-tab = 2;
-                }
-            }
-
-            if root.active-tab == 2: QueueView {
-                vertical-stretch: 1;
-                queue: root.queue;
-                queue-index: root.queue-index;
-
-                play-queue-index(idx) => { root.play-queue-index(idx); }
-                remove-queue-index(idx) => { root.remove-queue-index(idx); }
-                clear-upcoming-queue => { root.clear-upcoming-queue(); }
-            }
-
-            if root.active-tab == 3: SettingsView {
-                vertical-stretch: 1;
-                theme-mode: root.theme-mode;
-                launch-on-startup: root.launch-on-startup;
-                show-taskbar-pill: root.show-taskbar-pill;
-                audio-quality: root.audio-quality;
-                has-auth-cookies: root.has-auth-cookies;
-
-                set-theme-mode(m) => { root.set-theme-mode(m); }
-                toggle-startup => { root.toggle-startup(); }
-                toggle-taskbar-pill => { root.toggle-taskbar-pill(); }
-                set-audio-quality(q) => { root.set-audio-quality(q); }
-                save-cookies(c) => { root.save-cookies(c); }
-                clear-cookies => { root.clear-cookies(); }
-            }
-
-            // Persistent Mini-Player Footer on Search / Queue / Settings tabs
-            if root.active-tab != 0 && root.has-current-track: Rectangle {
-                height: 54px;
-                border-radius: 10px;
-                background: Theme.bg-card-hover;
-                border-width: 1px;
-                border-color: Theme.border;
-                clip: true;
-
-                VerticalLayout {
                     HorizontalLayout {
-                        vertical-stretch: 1;
                         padding-left: 8px;
-                        padding-right: 8px;
-                        spacing: 8px;
-
-                        // Clickable track info area -> switches to Now Playing
-                        Rectangle {
+                        padding-right: 6px;
+                        spacing: 6px;
+                        Text {
+                            text: root.error-banner;
+                            color: Theme.text-primary;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
                             horizontal-stretch: 1;
-                            background: transparent;
+                        }
+                        TouchArea {
+                            width: 22px;
+                            mouse-cursor: pointer;
+                            clicked => { root.dismiss-error(); }
 
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.active-tab = 0; }
+                            Path {
+                                width: 12px;
+                                height: 12px;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                fill: Theme.text-primary;
+                                commands: "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41z";
                             }
+                        }
+                    }
+                }
 
-                            HorizontalLayout {
-                                spacing: 8px;
+                // Active View
+                if root.active-tab == 0: NowPlayingView {
+                    vertical-stretch: 1;
+                    has-current-track: root.has-current-track;
+                    title: root.track-title;
+                    artist: root.track-artist;
+                    album: root.track-album;
+                    album-art: root.album-art;
+                    has-album-art: root.has-album-art;
+                    playback-status: root.playback-status;
+                    position-secs: root.position-secs;
+                    duration-secs: root.duration-secs;
+                    buffered-fraction: root.buffered-fraction;
+                    position-text: root.position-text;
+                    duration-text: root.duration-text;
+                    volume: root.volume;
+                    is-muted: root.is-muted;
+                    shuffle: root.shuffle;
+                    repeat-mode: root.repeat-mode;
+                    quality-label: root.quality-label;
+                    output-device-name: root.output-device-name;
+                    wave-phase: root.wave-phase;
+                    has-up-next: root.has-up-next;
+                    up-next-title: root.up-next-title;
+                    up-next-artist: root.up-next-artist;
+                    up-next-art: root.up-next-art;
+                    has-up-next-art: root.has-up-next-art;
 
-                                Rectangle {
-                                    width: 36px;
-                                    height: 36px;
-                                    y: (parent.height - self.height) / 2;
-                                    border-radius: 6px;
-                                    background: Theme.bg-input;
-                                    clip: true;
+                    toggle-play-pause => { root.toggle-play-pause(); }
+                    next-clicked => { root.next-clicked(); }
+                    previous-clicked => { root.previous-clicked(); }
+                    seek-requested(s) => { root.seek-requested(s); }
+                    seek-relative(d) => { root.seek-relative(d); }
+                    volume-changed(v) => { root.volume-changed(v); }
+                    volume-scroll(d) => { root.volume-scroll(d); }
+                    toggle-mute => { root.toggle-mute(); }
+                    toggle-shuffle => { root.toggle-shuffle(); }
+                    cycle-repeat => { root.cycle-repeat(); }
+                    open-queue => { root.active-tab = 2; }
+                    open-search => { root.active-tab = 1; }
+                }
 
-                                    if root.has-album-art: Image {
-                                        width: 100%;
-                                        height: 100%;
-                                        source: root.album-art;
-                                        image-fit: cover;
-                                    }
-                                    if !root.has-album-art: Text {
-                                        text: "♫";
-                                        color: Theme.text-muted;
-                                        font-size: 13px;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
+                if root.active-tab == 1: SearchView {
+                    vertical-stretch: 1;
+                    results: root.search-results;
+                    playlist-results: root.playlist-results;
+                    search-mode: root.search-mode;
+                    is-searching: root.is-searching;
+                    query-text <=> root.search-query-text;
+
+                    search-submitted(q, m) => { root.search-submitted(q, m); }
+                    set-search-mode(m) => { root.set-search-mode(m); }
+                    play-track(idx) => {
+                        root.play-search-track(idx);
+                        root.active-tab = 0;
+                    }
+                    enqueue-track(idx) => { root.enqueue-search-track(idx); }
+                    open-playlist(id) => {
+                        root.open-playlist(id);
+                        root.active-tab = 2;
+                    }
+                }
+
+                if root.active-tab == 2: QueueView {
+                    vertical-stretch: 1;
+                    queue: root.queue;
+                    queue-index: root.queue-index;
+
+                    play-queue-index(idx) => { root.play-queue-index(idx); }
+                    remove-queue-index(idx) => { root.remove-queue-index(idx); }
+                    clear-upcoming-queue => { root.clear-upcoming-queue(); }
+                }
+
+                if root.active-tab == 3: SettingsView {
+                    vertical-stretch: 1;
+                    theme-mode: root.theme-mode;
+                    launch-on-startup: root.launch-on-startup;
+                    show-taskbar-pill: root.show-taskbar-pill;
+                    audio-quality: root.audio-quality;
+                    has-auth-cookies: root.has-auth-cookies;
+
+                    set-theme-mode(m) => { root.set-theme-mode(m); }
+                    toggle-startup => { root.toggle-startup(); }
+                    toggle-taskbar-pill => { root.toggle-taskbar-pill(); }
+                    set-audio-quality(q) => { root.set-audio-quality(q); }
+                    save-cookies(c) => { root.save-cookies(c); }
+                    clear-cookies => { root.clear-cookies(); }
+                }
+
+                // Persistent Mini-Player Footer on Search / Queue / Settings tabs
+                if root.active-tab != 0 && root.has-current-track: Rectangle {
+                    height: 54px;
+                    border-radius: 10px;
+                    background: Theme.bg-card-hover;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    clip: true;
+
+                    VerticalLayout {
+                        HorizontalLayout {
+                            vertical-stretch: 1;
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+
+                            // Clickable track info area -> switches to Now Playing
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                background: transparent;
+
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.active-tab = 0; }
                                 }
 
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    alignment: center;
-                                    spacing: 1px;
+                                HorizontalLayout {
+                                    spacing: 8px;
 
-                                    Text {
-                                        text: root.track-title;
-                                        color: Theme.text-primary;
-                                        font-size: 12px;
-                                        font-weight: 600;
-                                        overflow: elide;
+                                    Rectangle {
+                                        width: 36px;
+                                        height: 36px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 6px;
+                                        background: Theme.bg-input;
+                                        clip: true;
+
+                                        if root.has-album-art: Image {
+                                            width: 100%;
+                                            height: 100%;
+                                            source: root.album-art;
+                                            image-fit: cover;
+                                        }
+                                        if !root.has-album-art: Path {
+                                            width: 15px;
+                                            height: 15px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                            fill: Theme.text-muted;
+                                            commands: "M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z";
+                                        }
                                     }
 
-                                    HorizontalLayout {
-                                        spacing: 6px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 1px;
+
                                         Text {
-                                            text: root.position-text + " / " + root.duration-text;
-                                            color: Theme.text-muted;
-                                            font-size: 10px;
-                                        }
-                                        if root.output-device-name != "": Text {
-                                            horizontal-stretch: 1;
-                                            text: "WASAPI: " + root.output-device-name
-                                                + (root.output-sample-rate-hz > 0 ? " (" + Math.round(root.output-sample-rate-hz / 1000) + "kHz)" : "");
-                                            color: Theme.accent-cyan;
-                                            font-size: 9.5px;
+                                            text: root.track-title;
+                                            color: Theme.text-primary;
+                                            font-size: 12px;
+                                            font-weight: 600;
                                             overflow: elide;
                                         }
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Text {
+                                                text: root.position-text + " / " + root.duration-text;
+                                                color: Theme.text-muted;
+                                                font-size: 10px;
+                                            }
+                                            if root.output-device-name != "": Text {
+                                                horizontal-stretch: 1;
+                                                text: "WASAPI: " + root.output-device-name
+                                                    + (root.sample-rate-text != "" ? " (" + root.sample-rate-text + ")" : "");
+                                                color: Theme.accent-cyan;
+                                                font-size: 9.5px;
+                                                overflow: elide;
+                                            }
+                                        }
                                     }
+                                }
+                            }
+
+                            // Mini Play/Pause
+                            Rectangle {
+                                width: 28px;
+                                height: 28px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 14px;
+                                background: Theme.accent-gradient-diag;
+
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.toggle-play-pause(); }
+                                }
+
+                                if root.playback-status == 2: Path {
+                                    width: 12px;
+                                    height: 12px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    fill: Theme.accent-text;
+                                    commands: "M6 5h4v14H6V5zm8 0h4v14h-4V5z";
+                                }
+                                if root.playback-status != 2: Path {
+                                    width: 12px;
+                                    height: 12px;
+                                    x: (parent.width - self.width) / 2 + 0.5px;
+                                    y: (parent.height - self.height) / 2;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    fill: Theme.accent-text;
+                                    commands: "M8 5.14v14l11-7-11-7z";
+                                }
+                            }
+
+                            // Mini Next
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 6px;
+                                background: mini-next-ta.has-hover ? Theme.bg-card : transparent;
+
+                                mini-next-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.next-clicked(); }
+                                }
+
+                                Path {
+                                    width: 13px;
+                                    height: 13px;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    fill: Theme.text-primary;
+                                    commands: "M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z";
                                 }
                             }
                         }
 
-                        // Mini Play/Pause
+                        // Slim cyan-to-purple progress line at bottom of mini-player
                         Rectangle {
-                            width: 28px;
-                            height: 28px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 14px;
-                            background: Theme.accent-gradient-diag;
+                            height: 2.5px;
+                            width: 100%;
+                            background: Theme.track-bg;
 
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.toggle-play-pause(); }
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                height: 100%;
+                                width: parent.width * (root.duration-secs > 0.0 ? clamp(root.position-secs / root.duration-secs, 0.0, 1.0) : 0.0);
+                                background: Theme.accent-gradient;
                             }
-
-                            Text {
-                                text: root.playback-status == 2 ? "⏸" : "▶";
-                                color: Theme.accent-text;
-                                font-size: 11px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        // Mini Next
-                        Rectangle {
-                            width: 26px;
-                            height: 26px;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 6px;
-                            background: mini-next-ta.has-hover ? Theme.bg-card : transparent;
-
-                            mini-next-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.next-clicked(); }
-                            }
-
-                            Text {
-                                text: "⏭";
-                                color: Theme.text-primary;
-                                font-size: 11px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-
-                    // Slim cyan-to-purple progress line at bottom of mini-player
-                    Rectangle {
-                        height: 2.5px;
-                        width: 100%;
-                        background: Theme.track-bg;
-
-                        Rectangle {
-                            x: 0px;
-                            y: 0px;
-                            height: 100%;
-                            width: parent.width * (root.duration-secs > 0.0 ? clamp(root.position-secs / root.duration-secs, 0.0, 1.0) : 0.0);
-                            background: Theme.accent-gradient;
                         }
                     }
                 }

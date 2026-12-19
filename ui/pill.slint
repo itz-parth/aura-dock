@@ -18,6 +18,8 @@ export component TaskbarPill inherits Window {
     in property <bool> has-album-art: false;
     // Driven by Rust timer at <= 12 FPS strictly while Playing
     in property <float> wave-phase: 0.0;
+    // Playback progress 0.0..=1.0 for the slim bottom edge progress line
+    in property <float> progress-fraction: 0.0;
 
     // Interaction callbacks
     callback pill-clicked();
@@ -136,12 +138,15 @@ export component TaskbarPill inherits Window {
                     spacing: 4px;
                     alignment: start;
 
-                    Text {
-                        text: "♪";
-                        color: root.playback-status != 0 ? root.accent-cyan : root.accent-purple;
-                        font-size: 11px;
-                        font-weight: 700;
-                        vertical-alignment: center;
+                    // Crisp monochrome music note vector icon
+                    Path {
+                        width: 10px;
+                        height: 10px;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: "M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z";
+                        fill: root.playback-status != 0 ? root.accent-cyan : root.accent-purple;
                     }
 
                     Text {
@@ -157,9 +162,9 @@ export component TaskbarPill inherits Window {
                     }
                 }
 
-                if root.playback-status != 0 && root.time-text != "": Text {
-                    text: root.time-text;
-                    color: root.text-muted;
+                if root.playback-status == 1 || (root.playback-status != 0 && root.time-text != ""): Text {
+                    text: root.playback-status == 1 ? "Buffering..." : root.time-text;
+                    color: root.playback-status == 1 ? root.accent-cyan : root.text-muted;
                     font-size: 9.5px;
                     font-weight: 500;
                     overflow: elide;
@@ -202,10 +207,10 @@ export component TaskbarPill inherits Window {
 
                 // Play / Pause button
                 Rectangle {
-                    width: 24px;
-                    height: 24px;
+                    width: 26px;
+                    height: 26px;
                     y: (parent.height - self.height) / 2;
-                    border-radius: 12px;
+                    border-radius: 13px;
                     background: pp-ta.pressed ? root.btn-press : (pp-ta.has-hover ? root.btn-hover : transparent);
 
                     animate background { duration: 100ms; }
@@ -221,21 +226,37 @@ export component TaskbarPill inherits Window {
                         }
                     }
 
-                    Text {
-                        text: root.playback-status == 2 ? "⏸" : "▶";
-                        color: root.text-primary;
-                        font-size: 11px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    // Pause icon when Playing (2)
+                    if root.playback-status == 2: Path {
+                        width: 12px;
+                        height: 12px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: "M6 19h4V5H6v14zm8-14v14h4V5h-4z";
+                        fill: root.text-primary;
+                    }
+
+                    // Play icon otherwise
+                    if root.playback-status != 2: Path {
+                        width: 12px;
+                        height: 12px;
+                        x: (parent.width - self.width) / 2 + 0.5px;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: "M8 5v14l11-7z";
+                        fill: root.text-primary;
                     }
                 }
 
                 // Next button
                 Rectangle {
-                    width: 24px;
-                    height: 24px;
+                    width: 26px;
+                    height: 26px;
                     y: (parent.height - self.height) / 2;
-                    border-radius: 12px;
+                    border-radius: 13px;
                     background: next-ta.pressed ? root.btn-press : (next-ta.has-hover ? root.btn-hover : transparent);
 
                     animate background { duration: 100ms; }
@@ -251,14 +272,34 @@ export component TaskbarPill inherits Window {
                         }
                     }
 
-                    Text {
-                        text: "⏭";
-                        color: root.text-primary;
-                        font-size: 11px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    Path {
+                        width: 12px;
+                        height: 12px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: "M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z";
+                        fill: root.text-primary;
                     }
                 }
+            }
+        }
+
+        // Slim 2px cyan-to-purple gradient progress line along bottom edge when active
+        if root.playback-status != 0: Rectangle {
+            x: 0px;
+            y: parent.height - 2px;
+            width: parent.width;
+            height: 2px;
+            background: root.is-dark ? #ffffff12 : #0f172a10;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width * Math.clamp(root.progress-fraction, 0.0, 1.0);
+                height: 2px;
+                background: @linear-gradient(90deg, root.accent-cyan 0%, root.accent-purple 100%);
             }
         }
     }

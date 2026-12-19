@@ -28,6 +28,9 @@ export component QueueView inherits VerticalLayout {
     callback remove-queue-index(int);
     callback clear-upcoming-queue();
 
+    property <bool> has-active: root.queue.length > 0 && root.queue-index >= 0 && root.queue-index < root.queue.length;
+    property <int> upcoming-count: has-active ? Math.max(0, root.queue.length - root.queue-index - 1) : root.queue.length;
+
     spacing: 8px;
     padding: 4px;
 
@@ -36,7 +39,9 @@ export component QueueView inherits VerticalLayout {
         spacing: 8px;
 
         Text {
-            text: "Up Next (" + root.queue.length + " Tracks)";
+            text: root.has-active
+                ? "Up Next (" + root.upcoming-count + (root.upcoming-count == 1 ? " Track)" : " Tracks)")
+                : "Queue (" + root.queue.length + (root.queue.length == 1 ? " Track)" : " Tracks)");
             color: Theme.text-primary;
             font-size: 13px;
             font-weight: 600;
@@ -44,7 +49,7 @@ export component QueueView inherits VerticalLayout {
             horizontal-stretch: 1;
         }
 
-        if root.queue.length > 1: Rectangle {
+        if root.upcoming-count > 0: Rectangle {
             width: 58px;
             height: 24px;
             y: (parent.height - self.height) / 2;
@@ -101,20 +106,59 @@ export component QueueView inherits VerticalLayout {
             }
 
             HorizontalLayout {
-                padding-left: 10px;
+                padding-left: 8px;
                 padding-right: 8px;
-                spacing: 10px;
+                spacing: 8px;
 
                 // Active track indicator
                 Rectangle {
-                    width: 20px;
-                    Text {
-                        text: idx == root.queue-index ? "▶" : ("" + (idx + 1));
-                        color: idx == root.queue-index ? Theme.accent-cyan : Theme.text-muted;
-                        font-size: 12px;
-                        font-weight: idx == root.queue-index ? 700 : 500;
+                    width: 18px;
+                    if idx == root.queue-index: Path {
+                        width: 12px;
+                        height: 12px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        fill: Theme.accent-cyan;
+                        commands: "M8 5.14v14l11-7-11-7z";
+                    }
+                    if idx != root.queue-index: Text {
+                        text: "" + (idx + 1);
+                        color: Theme.text-muted;
+                        font-size: 11.5px;
+                        font-weight: 500;
                         horizontal-alignment: center;
                         vertical-alignment: center;
+                    }
+                }
+
+                // 36x36 rounded thumbnail
+                Rectangle {
+                    width: 36px;
+                    height: 36px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: Theme.bg-input;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    clip: true;
+
+                    if item.has-thumbnail: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: item.thumbnail;
+                        image-fit: cover;
+                    }
+                    if !item.has-thumbnail: Path {
+                        width: 15px;
+                        height: 15px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        fill: Theme.text-muted;
+                        commands: "M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z";
                     }
                 }
 
@@ -126,7 +170,7 @@ export component QueueView inherits VerticalLayout {
                     Text {
                         text: item.title;
                         color: idx == root.queue-index ? Theme.accent-cyan : Theme.text-primary;
-                        font-size: 13px;
+                        font-size: 12.5px;
                         font-weight: idx == root.queue-index ? 600 : 500;
                         overflow: elide;
                     }
@@ -146,7 +190,6 @@ export component QueueView inherits VerticalLayout {
                     vertical-alignment: center;
                 }
 
-                // Hover remove button (cannot remove currently playing track or allow any except active)
                 if idx != root.queue-index: Rectangle {
                     width: 24px;
                     height: 24px;
@@ -162,12 +205,15 @@ export component QueueView inherits VerticalLayout {
                         }
                     }
 
-                    Text {
-                        text: "✕";
-                        color: rm-ta.has-hover ? Theme.danger : Theme.text-secondary;
-                        font-size: 11px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    Path {
+                        width: 12px;
+                        height: 12px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        fill: rm-ta.has-hover ? Theme.danger : Theme.text-secondary;
+                        commands: "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41z";
                     }
                 }
             }

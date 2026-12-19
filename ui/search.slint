@@ -15,10 +15,14 @@ export component SearchView inherits VerticalLayout {
     callback enqueue-track(int);
     callback open-playlist(string);
 
+    init => {
+        search-input.focus();
+    }
+
     spacing: 8px;
     padding: 4px;
 
-    // Rounded search box with magnifying glass & clear button
+    // Rounded search box with vector magnifying glass & clear button + primary Go button
     Rectangle {
         height: 36px;
         border-radius: 10px;
@@ -28,14 +32,17 @@ export component SearchView inherits VerticalLayout {
 
         HorizontalLayout {
             padding-left: 10px;
-            padding-right: 6px;
-            spacing: 6px;
+            padding-right: 5px;
+            spacing: 8px;
 
-            Text {
-                text: "🔍";
-                color: Theme.text-muted;
-                font-size: 12px;
-                vertical-alignment: center;
+            Path {
+                width: 15px;
+                height: 15px;
+                y: (parent.height - self.height) / 2;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                fill: search-input.has-focus ? Theme.accent-cyan : Theme.text-muted;
+                commands: "M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z";
             }
 
             Rectangle {
@@ -75,26 +82,29 @@ export component SearchView inherits VerticalLayout {
                     mouse-cursor: pointer;
                     clicked => {
                         root.query-text = "";
+                        search-input.focus();
                     }
                 }
 
-                Text {
-                    text: "✕";
-                    color: Theme.text-secondary;
-                    font-size: 10px;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                Path {
+                    width: 12px;
+                    height: 12px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    fill: Theme.text-secondary;
+                    commands: "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12 19 6.41z";
                 }
             }
 
             Rectangle {
-                width: 56px;
+                width: 52px;
                 height: 26px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 7px;
-                background: go-ta.has-hover ? Theme.accent-gradient : Theme.bg-card;
-                border-width: 1px;
-                border-color: Theme.border;
+                background: Theme.accent-gradient;
+                opacity: go-ta.has-hover ? 1.0 : 0.88;
 
                 go-ta := TouchArea {
                     mouse-cursor: pointer;
@@ -105,9 +115,9 @@ export component SearchView inherits VerticalLayout {
 
                 Text {
                     text: root.is-searching ? "..." : "Go";
-                    color: go-ta.has-hover ? Theme.accent-text : Theme.text-primary;
+                    color: Theme.accent-text;
                     font-size: 11.5px;
-                    font-weight: 600;
+                    font-weight: 700;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -196,7 +206,6 @@ export component SearchView inherits VerticalLayout {
                 padding-right: 8px;
                 spacing: 8px;
 
-                // Row number
                 Text {
                     width: 18px;
                     text: "" + (idx + 1);
@@ -223,12 +232,15 @@ export component SearchView inherits VerticalLayout {
                         source: item.thumbnail;
                         image-fit: cover;
                     }
-                    if !item.has-thumbnail: Text {
-                        text: "♫";
-                        color: Theme.text-muted;
-                        font-size: 14px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    if !item.has-thumbnail: Path {
+                        width: 16px;
+                        height: 16px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        fill: Theme.text-muted;
+                        commands: "M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z";
                     }
                 }
 
@@ -268,12 +280,15 @@ export component SearchView inherits VerticalLayout {
                         }
                     }
 
-                    Text {
-                        text: "▶";
-                        color: play-ta.has-hover ? Theme.accent-text : Theme.text-primary;
-                        font-size: 11px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    Path {
+                        width: 13px;
+                        height: 13px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        fill: play-ta.has-hover ? Theme.accent-text : Theme.text-primary;
+                        commands: "M8 5.14v14l11-7-11-7z";
                     }
                 }
 
@@ -292,13 +307,15 @@ export component SearchView inherits VerticalLayout {
                         }
                     }
 
-                    Text {
-                        text: "+";
-                        color: enq-ta.has-hover ? Theme.accent-text : Theme.text-primary;
-                        font-size: 15px;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    Path {
+                        width: 14px;
+                        height: 14px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        fill: enq-ta.has-hover ? Theme.accent-text : Theme.text-primary;
+                        commands: "M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z";
                     }
                 }
             }
@@ -352,12 +369,15 @@ export component SearchView inherits VerticalLayout {
                         source: pl.thumbnail;
                         image-fit: cover;
                     }
-                    if !pl.has-thumbnail: Text {
-                        text: "▤";
-                        color: Theme.text-muted;
-                        font-size: 14px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
+                    if !pl.has-thumbnail: Path {
+                        width: 16px;
+                        height: 16px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        fill: Theme.text-muted;
+                        commands: "M3 13h2v-2H3v2zm0 4h2v-2H3v2zm0-8h2V7H3v2zm4 4h14v-2H7v2zm0 4h14v-2H7v2zM7 7v2h14V7H7z";
                     }
                 }
 

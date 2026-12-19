@@ -299,12 +299,10 @@ impl DecoderThread {
         self.pending_pcm.clear();
         self.pending_offset = 0;
 
-        // Probe device config by opening with a ringbuf sized to the negotiated device rate.
-        // We use a generous initial capacity, then wrap in AudioOutput.
-        // Since we don't know the exact rate until AudioOutput::open_default queries the device,
-        // 48000 * 2 * 200ms = 19200 samples (~76 KB); for 192kHz stereo 200ms is 76800 samples (~300 KB).
-        // Let's size at 48kHz * 2 * 200ms or 96kHz * 2 * 200ms (~150 KB, matching section 6.4 budget).
-        let capacity = (48_000 * 2 * RINGBUF_DURATION_MS) / 1000;
+        // Probe the active WASAPI device format first so the 200 ms PCM ring buffer is sized
+        // accurately for 44.1 kHz, 48 kHz, 96 kHz, 192 kHz, or multi-channel DACs.
+        let (probe_rate, probe_channels) = AudioOutput::probe_default_format()?;
+        let capacity = ((probe_rate as usize) * probe_channels * RINGBUF_DURATION_MS) / 1000;
         let rb = HeapRb::<f32>::new(capacity.max(4096));
         let (prod, cons) = rb.split();
 
@@ -377,11 +375,13 @@ impl DecoderThread {
         ) {
             Ok(probed) => probed,
             Err(err) => {
-                tracing::error!("Symphonia probe failed: {err}");
+                stats.log_probe_failure(&err);
+                let msg = stats
+                    .take_error()
+                    .unwrap_or_else(|| format!("Unsupported stream: {err}"));
+                tracing::error!("Symphonia probe failed: {msg} (raw: {err})");
                 let _ = self.event_tx.try_send(AudioEvent::Buffering(false));
-                let _ = self
-                    .event_tx
-                    .try_send(AudioEvent::Error(format!("Unsupported stream: {err}")));
+                let _ = self.event_tx.try_send(AudioEvent::Error(msg));
                 return;
             }
         };
@@ -523,11 +523,13 @@ impl DecoderThread {
                 return true;
             }
             Err(err) => {
-                tracing::error!("Demux error: {err}");
+                let msg = active
+                    .stats
+                    .take_error()
+                    .unwrap_or_else(|| format!("Stream read error: {err}"));
+                tracing::error!("Demux error: {msg} (raw: {err})");
                 self.active = None;
-                let _ = self
-                    .event_tx
-                    .try_send(AudioEvent::Error(format!("Stream read error: {err}")));
+                let _ = self.event_tx.try_send(AudioEvent::Error(msg));
                 return false;
             }
         };
@@ -555,7 +557,15 @@ impl DecoderThread {
                 tracing::warn!("Skipping corrupt audio frame: {msg}");
                 return true;
             }
-            Err(SymphoniaError::IoError(_)) => return true,
+            Err(SymphoniaError::IoError(err)) => {
+                if let Some(fatal) = active.stats.take_error() {
+                    tracing::error!("Fatal stream I/O error during decode: {fatal} (raw: {err})");
+                    self.active = None;
+                    let _ = self.event_tx.try_send(AudioEvent::Error(fatal));
+                    return false;
+                }
+                return true;
+            }
             Err(err) => {
                 tracing::error!("Fatal decode error: {err}");
                 self.active = None;

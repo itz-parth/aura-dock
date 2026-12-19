@@ -7,6 +7,7 @@ export component SettingsView inherits VerticalLayout {
     in property <int> audio-quality: 1; // 0=Normal, 1=High
     in property <bool> has-auth-cookies: false;
     in-out property <string> cookie-input: "";
+    in-out property <string> cookie-feedback: "";
 
     callback set-theme-mode(int);
     callback toggle-startup();
@@ -222,6 +223,7 @@ export component SettingsView inherits VerticalLayout {
             spacing: 8px;
 
             HorizontalLayout {
+                spacing: 6px;
                 Text {
                     text: "YTMusic Auth Cookies (DPAPI Encrypted)";
                     color: Theme.text-primary;
@@ -229,7 +231,13 @@ export component SettingsView inherits VerticalLayout {
                     font-weight: 600;
                     horizontal-stretch: 1;
                 }
-                Text {
+                if root.cookie-feedback != "": Text {
+                    text: root.cookie-feedback;
+                    color: Theme.accent-cyan;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+                if root.cookie-feedback == "": Text {
                     text: root.has-auth-cookies ? "Saved" : "None";
                     color: root.has-auth-cookies ? Theme.accent-cyan : Theme.text-muted;
                     font-size: 11px;
@@ -272,21 +280,24 @@ export component SettingsView inherits VerticalLayout {
                 Rectangle {
                     horizontal-stretch: 1;
                     border-radius: 6px;
-                    background: save-ta.has-hover ? Theme.accent-gradient : Theme.bg-input;
+                    opacity: root.cookie-input != "" ? 1.0 : 0.45;
+                    background: (root.cookie-input != "" && save-ta.has-hover) ? Theme.accent-gradient : Theme.bg-input;
                     border-width: 1px;
                     border-color: Theme.border;
 
                     save-ta := TouchArea {
-                        mouse-cursor: pointer;
+                        enabled: root.cookie-input != "";
+                        mouse-cursor: root.cookie-input != "" ? pointer : default;
                         clicked => {
                             root.save-cookies(root.cookie-input);
                             root.cookie-input = "";
+                            root.cookie-feedback = "Cookies saved";
                         }
                     }
 
                     Text {
                         text: "Save & Encrypt";
-                        color: save-ta.has-hover ? Theme.accent-text : Theme.text-primary;
+                        color: (root.cookie-input != "" && save-ta.has-hover) ? Theme.accent-text : Theme.text-primary;
                         font-size: 11px;
                         font-weight: 600;
                         horizontal-alignment: center;
@@ -303,7 +314,10 @@ export component SettingsView inherits VerticalLayout {
 
                     clr-ta := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.clear-cookies(); }
+                        clicked => {
+                            root.clear-cookies();
+                            root.cookie-feedback = "Cookies cleared";
+                        }
                     }
 
                     Text {
