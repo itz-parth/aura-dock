@@ -445,6 +445,20 @@ pub fn run_ui(
         });
     }
 
+    // Lightweight 1 Hz Win32-only keeper (zero Slint redraws, zero watch polling) so clicking the
+    // Windows 11 taskbar never buries the pill behind `Shell_TrayWnd`, and fullscreen exit restores it.
+    let pill_keeper_timer = Rc::new(Timer::default());
+    {
+        let pill_win_c = Rc::clone(&pill_win);
+        let cache_c = Rc::clone(&cache);
+        pill_keeper_timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+            let show_pill = cache_c.borrow().config.show_taskbar_pill;
+            if let Some(ref pw) = *pill_win_c.borrow() {
+                pw.sync_visibility(show_pill);
+            }
+        });
+    }
+
     slint::run_event_loop_until_quit()
         .map_err(|e| anyhow::anyhow!("Slint event loop error: {e}"))?;
 

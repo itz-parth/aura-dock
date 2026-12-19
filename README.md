@@ -1,34 +1,37 @@
 # Aura-Dock
 
-A lightweight, native Windows 11 YouTube Music tray widget built in Rust with **Slint** (software renderer), **Symphonia**, **CPAL (WASAPI)**, and **yt-dlp**.
+A lightweight, native Windows 11 YouTube Music taskbar widget and flyout player built in Rust with **Slint** (software renderer), **Symphonia**, **CPAL (WASAPI)**, and **yt-dlp**.
 
-Click the system tray icon to open a compact, frameless Windows 11 flyout with full playback controls, YouTube Music search, queue management, settings, and OS media integration.
+Click the compact **taskbar pill** on the left side of the Windows 11 taskbar (or the system tray icon) to open a glassmorphic flyout with full playback controls, YouTube Music search, playlists, queue management, and OS media integration.
 
 ---
 
 ## Features
 
-- **Native Windows 11 Flyout**
-  - Frameless `WS_POPUP | WS_EX_TOOLWINDOW` window hidden from Alt+Tab and the taskbar
-  - Mica backdrop (with Acrylic fallback), DWM rounded corners, and `PerMonitorV2` DPI awareness
-  - Automatic Light / Dark / Auto theme sync via `AppsUseLightTheme` and `WM_SETTINGCHANGE`
-  - Smart `rcWork` positioning near the cursor, `WM_ACTIVATE` auto-hide, and 150 ms click-toggle debounce
-- **YouTube Music Playback & Queue**
-  - Search YouTube Music (up to 25 results) with instant play and enqueue actions
-  - Queue management with Fisher-Yates shuffle, repeat (`Off` / `All` / `One`), and 50-item playback history
-  - Automatic `T - 15s` pre-fetching for smooth track transitions
+- **Left-Side Windows 11 Taskbar Pill**
+  - Compact, borderless, non-activating (`WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) pill docked in the left Widgets zone of `Shell_TrayWnd`
+  - 28×28 rounded album art (or Aura-Dock icon when idle), elided track label + elapsed/total time, 7-bar animated cyan-to-purple waveform (≤12 FPS only while playing), and inline **Play/Pause** & **Next** buttons
+  - Mouse-wheel volume control (±5% steps) and automatic left-edge flyout anchoring
+  - Auto-clamps away from the Start button and adapts to `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and Light/Dark theme changes
+  - Automatic fullscreen hiding (restores cleanly when exiting fullscreen) and z-order keeper so taskbar clicks never bury it
+- **Modern Glassmorphic Flyout UI**
+  - `396×580` frameless window with Mica/Acrylic backdrop, DWM rounded corners, `PerMonitorV2` DPI awareness, and cyan-to-purple Aura accent gradient (`#38d9ff` → `#a855f7`)
+  - **Now Playing:** `164×164` album art with quality badge, 3-layer seek bar (base + buffered progress + gradient fill + thumb), 7-control transport row (`Shuffle`, `Prev`, `-10s`, `Play/Pause`, `+10s`, `Next`, `Repeat`), volume slider + wheel, active **WASAPI** output badge, and clickable **Up Next** peek card
+  - **Search:** `Songs` and `Playlists` filter chips, numbered rows with `40×40` thumbnails, Play/Enqueue, and playlist loading
+  - **Queue:** `Up Next ({count} Tracks)` with active-track highlight, hover remove (`✕`), and `Clear` upcoming button
+  - **Settings:** Theme (`Auto` / `Light` / `Dark`), Audio Quality (`Normal` / `High`), **Show Taskbar Pill** toggle, Launch on Startup, and DPAPI-encrypted cookie import
+  - **Persistent Mini-Player Footer** on Search, Queue, and Settings tabs with `WASAPI: {device} ({rate}kHz)` badge
+- **Real-Time Low-Footprint Audio & Streaming**
+  - Dedicated OS decoder thread (`symphonia` for M4A/AAC & WebM + `rubato` sample-rate conversion)
+  - Lock-free SPSC `ringbuf` (~200 ms PCM) feeding the real-time CPAL WASAPI callback (zero allocations/locks/I/O)
+  - Live `buffered_fraction` telemetry, click-free `AtomicU32` volume ramping, and automatic audio device hot-swap
   - Stream resolution via `yt-dlp` (primary, auto-discovered on `PATH` and WinGet directories with hidden console window) and `rusty_ytdl` (fallback)
   - Seekable HTTP `Range` streaming (`HttpRangeMediaSource`) with a 3 MB circular byte buffer and expired-URL re-resolution
-- **Real-Time Low-Footprint Audio**
-  - Dedicated OS decoder thread (`symphonia` for M4A/AAC & WebM + `rubato` sample-rate conversion)
-  - Lock-free SPSC `ringbuf` (~200 ms PCM) feeding the real-time CPAL WASAPI callback
-  - Click-free `AtomicU32` volume ramping and automatic audio device hot-swap handling
-  - Software-rendered Slint UI with **0 Hz** state polling when the flyout is hidden
-  - Bounded `128×128` RGBA8 LRU album art cache (20 items)
+  - `T - 15s` next-track pre-fetching, **0 Hz** idle polling when flyout is hidden & playback is stopped/paused, and bounded `128×128` RGBA8 LRU album art cache (20 items)
 - **Windows OS Integration**
-  - System tray icon with context menu (`Show/Hide`, `Play/Pause`, `Next`, `Previous`, `Quit`)
+  - System tray fallback menu (`Show/Hide Flyout`, `Show/Hide Taskbar Pill`, `Play/Pause`, `Next`, `Previous`, `Quit`)
   - Windows System Media Transport Controls (SMTC) via `souvlaki` for hardware media keys and the Action Center media card
-  - Single-instance enforcement (`Global\RustYtmWidget_SingleInstance` + wake broadcast)
+  - Single-instance enforcement (`Global\AuraDock_SingleInstance` + `AuraDock_Wake` broadcast)
   - Optional launch-on-startup registry toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YtmWidget`)
   - Optional browser cookie import encrypted with **Windows DPAPI** (`auth.bin`)
 
@@ -40,7 +43,8 @@ Aura-Dock isolates work across **four execution contexts** connected by bounded 
 
 ```text
 Main Thread (UI & Win32 Loop)
-  Slint (software renderer), tray-icon, Mica/DWM, DPI, theme sync
+  Slint (software renderer): TaskbarPill + MainWindow flyout,
+  per-HWND Win32 hooks, tray-icon, Mica/DWM, DPI, theme sync
         │  UiCommand (mpsc, cap=64)    ▲  UiState (watch)
         ▼                              │
 Async Controller (Tokio, 2 worker threads)
@@ -49,7 +53,7 @@ Async Controller (Tokio, 2 worker threads)
         │  AudioCommand (crossbeam)    ▲  AudioEvent (crossbeam)
         ▼                              │
 Decoder Thread (dedicated OS thread)
-  Symphonia demux/decode + Rubato resampler
+  Symphonia demux/decode + Rubato resampler + OutputInfo / buffered_fraction
         │  Lock-free SPSC ringbuf (~200 ms f32 PCM)
         ▼
 WASAPI Audio Callback (CPAL real-time thread)
@@ -77,10 +81,11 @@ winget install -e --id yt-dlp.yt-dlp
 ## Build & Run
 
 ```powershell
-# Type-check
+# Type-check & lint
 cargo check
+cargo clippy --all-targets -- -D warnings
 
-# Run unit tests (queue, SMTC, tray, HTTP range stream, resolver, art cache)
+# Run unit tests (31 tests: queue, SMTC, tray, flyout, pill geometry, stream, resolver, art cache)
 cargo test
 
 # Run debug build
@@ -113,18 +118,20 @@ cargo build --release
 │   ├── app.ico              # Application & tray icon
 │   └── app.manifest         # PerMonitorV2 DPI & visual styles manifest
 ├── ui/
-│   ├── main.slint           # Flyout shell, tab bar, theme tokens
-│   ├── now_playing.slint    # Album art, seek bar, transport, volume
-│   ├── search.slint         # Search input & results list
-│   ├── queue.slint          # Up Next queue view
-│   └── settings.slint       # Theme, startup, audio quality, cookie import
+│   ├── theme.slint          # Shared Dark/Light Aura glassmorphic design tokens
+│   ├── pill.slint           # Left-side Windows 11 taskbar pill widget
+│   ├── main.slint           # Flyout shell, header, tab bar, mini-player footer
+│   ├── now_playing.slint    # Album art, waveform, 3-layer seek bar, transport, WASAPI pill
+│   ├── search.slint         # Songs/Playlists search & thumbnail results
+│   ├── queue.slint          # Up Next queue view with clear/remove actions
+│   └── settings.slint       # Theme, quality, pill toggle, startup, cookie auth
 └── src/
     ├── main.rs              # Single-instance guard, logging, controller loop
     ├── config.rs            # config.toml, DPAPI cookies, startup registry
     ├── state.rs             # Shared domain types & channel contracts
-    ├── audio/               # Symphonia decoder, CPAL output, QueueManager
-    ├── ytmusic/             # YTMusic client, resolver, HTTP range stream, art cache
-    ├── ui/                  # Slint loop, Win32 flyout mechanics, theme sync
+    ├── audio/               # Symphonia decoder, CPAL WASAPI output, QueueManager
+    ├── ytmusic/             # YTMusic client, yt-dlp/rusty_ytdl resolver, HTTP range stream, art cache
+    ├── ui/                  # Dual-window Slint loop, per-HWND flyout hooks, taskbar pill, theme sync
     └── os/                  # System tray icon & Windows SMTC bridge
 ```
 
@@ -132,6 +139,6 @@ cargo build --release
 
 ## Troubleshooting
 
-- **Flyout icon not visible on the taskbar:** Check the Windows notification overflow (`^` near the clock) — Aura-Dock runs from the system tray.
+- **Taskbar pill not visible:** Verify **Show Taskbar Pill** is enabled in Settings (or the system tray menu). If Windows taskbar auto-hide is enabled or you use multiple monitors, the pill docks to the primary `Shell_TrayWnd`.
 - **`Failed to resolve stream` error:** Verify `yt-dlp` is installed (`yt-dlp --version`). Aura-Dock automatically checks `PATH`, `%LOCALAPPDATA%\Microsoft\WinGet\Links`, and `%LOCALAPPDATA%\Microsoft\WinGet\Packages\`. For region/bot-gated tracks or private playlists, import YouTube Music browser cookies in **Settings**.
 - **Debugging startup or playback issues:** Check the latest log file in `%LOCALAPPDATA%\ytm-widget\logs\`.

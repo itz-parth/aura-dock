@@ -126,16 +126,15 @@ mod win32 {
     };
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Shell::{
-        SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-        QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, FindWindowW, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
-        GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_DISPLAYCHANGE,
-        WM_DPICHANGED, WM_MOUSEACTIVATE, WM_SETTINGCHANGE, WS_CAPTION, WS_EX_APPWINDOW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+        GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOPMOST,
+        MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+        SW_SHOWNOACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_SETTINGCHANGE,
+        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
     };
 
     use crate::ui::flyout::{register_window_hook, remove_window_hook, HookResult, WindowHookCallback};
@@ -210,10 +209,7 @@ mod win32 {
         // SAFETY: Win32 shell/window queries on the UI thread.
         unsafe {
             if let Ok(state) = SHQueryUserNotificationState() {
-                if state == QUNS_RUNNING_D3D_FULL_SCREEN
-                    || state == QUNS_BUSY
-                    || state == QUNS_PRESENTATION_MODE
-                {
+                if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
                     return true;
                 }
             }
@@ -231,6 +227,13 @@ mod win32 {
                 if fg == tray {
                     return false;
                 }
+            }
+
+            // Ignore normal titled/maximized windows (e.g. browsers, IDEs) — only borderless
+            // windows covering the full monitor count as true fullscreen.
+            let fg_style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+            if (fg_style & WS_CAPTION.0) == WS_CAPTION.0 {
+                return false;
             }
 
             let mut win_rc = RECT::default();
@@ -442,6 +445,46 @@ mod win32 {
             changed
         }
 
+        /// Raises the pill above `Shell_TrayWnd` only if the taskbar moved ahead of it in z-order.
+        pub fn ensure_above_taskbar(&self) {
+            let class_name = wide_null("Shell_TrayWnd");
+            // SAFETY: valid HWNDs on the UI thread; read-only z-order walk bounded by a small cap.
+            unsafe {
+                let Ok(tray) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) else {
+                    return;
+                };
+                if tray.0.is_null() || !IsWindowVisible(tray).as_bool() {
+                    return;
+                }
+                let mut cur = tray;
+                let mut found_above = false;
+                for _ in 0..16 {
+                    let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                        break;
+                    };
+                    if prev.0.is_null() {
+                        break;
+                    }
+                    if prev == self.hwnd {
+                        found_above = true;
+                        break;
+                    }
+                    cur = prev;
+                }
+                if !found_above {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+
         /// Shows the pill without activating it (`SW_SHOWNOACTIVATE`) and keeps it topmost.
         pub fn show(&self) {
             self.reanchor();
@@ -455,7 +498,7 @@ mod win32 {
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
             }
             if let Ok(mut guard) = self.shared.lock() {
@@ -504,6 +547,8 @@ mod win32 {
                     .unwrap_or(false);
                 if was_fs || !self.is_visible() {
                     self.show();
+                } else {
+                    self.ensure_above_taskbar();
                 }
             }
         }
