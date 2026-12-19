@@ -225,6 +225,9 @@ pub(crate) fn decode_ico_to_rgba(ico_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)
         return Err(anyhow!("ICO DIB header too short"));
     }
     let header_size = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    if header_size < 40 || header_size > payload.len() {
+        return Err(anyhow!("invalid ICO DIB header size: {header_size}"));
+    }
     let bpp = u16::from_le_bytes([payload[14], payload[15]]);
     if bpp != 32 {
         return Err(anyhow!("unsupported ICO bit depth: {bpp}"));
@@ -270,5 +273,35 @@ mod tests {
         assert_eq!(w, 32);
         assert_eq!(h, 32);
         assert_eq!(rgba.len(), 32 * 32 * 4);
+    }
+
+    fn single_dib_ico(header_size: u32) -> Vec<u8> {
+        let mut payload = vec![0u8; 40 + 1 * 1 * 4];
+        payload[0..4].copy_from_slice(&header_size.to_le_bytes());
+        payload[14..16].copy_from_slice(&32u16.to_le_bytes());
+
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // type = icon
+        ico.extend_from_slice(&1u16.to_le_bytes()); // count
+        ico.push(1); // width
+        ico.push(1); // height
+        ico.push(0); // color count
+        ico.push(0); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
+        ico.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // data size
+        ico.extend_from_slice(&22u32.to_le_bytes()); // data offset
+        assert_eq!(ico.len(), 22);
+        ico.extend_from_slice(&payload);
+        ico
+    }
+
+    #[test]
+    fn rejects_dib_with_invalid_header_size() {
+        assert!(decode_ico_to_rgba(&single_dib_ico(0)).is_err());
+        assert!(decode_ico_to_rgba(&single_dib_ico(12)).is_err());
+        assert!(decode_ico_to_rgba(&single_dib_ico(4096)).is_err());
+        assert!(decode_ico_to_rgba(&single_dib_ico(40)).is_ok());
     }
 }

@@ -141,8 +141,10 @@ fn map_media_event(
         MediaControlEvent::Toggle => Some(UiCommand::TogglePlayPause),
         MediaControlEvent::Next => Some(UiCommand::Next),
         MediaControlEvent::Previous => Some(UiCommand::Previous),
-        MediaControlEvent::Stop => Some(UiCommand::Pause),
-        MediaControlEvent::SetPosition(MediaPosition(pos)) => Some(UiCommand::Seek(pos)),
+        MediaControlEvent::Stop => Some(UiCommand::Stop),
+        MediaControlEvent::SetPosition(MediaPosition(pos)) => {
+            Some(UiCommand::Seek(clamp_seek_position(pos, total_dur)))
+        }
         MediaControlEvent::Seek(direction) => Some(UiCommand::Seek(compute_seek_target(
             current_pos,
             total_dur,
@@ -171,14 +173,17 @@ fn compute_seek_target(
 ) -> Duration {
     match direction {
         SeekDirection::Forward => {
-            let target = current_pos.saturating_add(offset);
-            if total_dur.is_zero() {
-                target
-            } else {
-                target.min(total_dur)
-            }
+            clamp_seek_position(current_pos.saturating_add(offset), total_dur)
         }
         SeekDirection::Backward => current_pos.saturating_sub(offset),
+    }
+}
+
+fn clamp_seek_position(target: Duration, total_dur: Duration) -> Duration {
+    if total_dur.is_zero() {
+        target
+    } else {
+        target.min(total_dur)
     }
 }
 
@@ -226,6 +231,37 @@ mod tests {
                 Duration::from_secs(100),
             ),
             Some(UiCommand::Seek(d)) if d == Duration::from_secs(42)
+        ));
+        assert!(matches!(
+            map_media_event(
+                MediaControlEvent::Stop,
+                Duration::from_secs(10),
+                Duration::from_secs(100),
+            ),
+            Some(UiCommand::Stop)
+        ));
+    }
+
+    #[test]
+    fn absolute_seek_clamps_to_duration() {
+        let dur = Duration::from_secs(100);
+        assert!(matches!(
+            map_media_event(
+                MediaControlEvent::SetPosition(MediaPosition(Duration::from_secs(150))),
+                Duration::ZERO,
+                dur,
+            ),
+            Some(UiCommand::Seek(d)) if d == dur
+        ));
+        // Unknown duration leaves the requested position unclamped.
+        let requested = Duration::from_secs(150);
+        assert!(matches!(
+            map_media_event(
+                MediaControlEvent::SetPosition(MediaPosition(requested)),
+                Duration::ZERO,
+                Duration::ZERO,
+            ),
+            Some(UiCommand::Seek(d)) if d == requested
         ));
     }
 }

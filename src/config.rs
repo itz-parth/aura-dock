@@ -117,8 +117,17 @@ pub fn save_auth_cookies(cookies: &str) -> Result<()> {
         )
         .context("CryptProtectData failed")?;
 
-        let encrypted = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
-        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+        let encrypted = if !out_blob.pbData.is_null() {
+            let bytes = if out_blob.cbData > 0 {
+                std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
+            } else {
+                Vec::new()
+            };
+            let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+            bytes
+        } else {
+            Vec::new()
+        };
 
         let path = config_dir()?.join(AUTH_FILE);
         fs::write(&path, encrypted)
@@ -171,9 +180,17 @@ pub fn load_auth_cookies() -> Result<Option<String>> {
         )
         .context("CryptUnprotectData failed")?;
 
-        let bytes = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec();
-        let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
-        bytes
+        if !out_blob.pbData.is_null() {
+            let bytes = if out_blob.cbData > 0 {
+                std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
+            } else {
+                Vec::new()
+            };
+            let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
+            bytes
+        } else {
+            Vec::new()
+        }
     };
 
     let text = String::from_utf8(decrypted).context("Decrypted cookies are not valid UTF-8")?;

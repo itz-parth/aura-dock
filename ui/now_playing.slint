@@ -260,11 +260,13 @@ export component NowPlayingView inherits VerticalLayout {
                     if (event.kind == PointerEventKind.down) {
                         root.is-seeking = true;
                         root.seek-fraction = clamp(self.mouse-x / seek-track.width, 0.0, 1.0);
-                    } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                    } else if (event.kind == PointerEventKind.up) {
                         if (root.is-seeking) {
                             root.is-seeking = false;
                             root.seek-requested(root.seek-fraction * root.duration-secs);
                         }
+                    } else if (event.kind == PointerEventKind.cancel) {
+                        root.is-seeking = false;
                     }
                 }
                 moved => {
