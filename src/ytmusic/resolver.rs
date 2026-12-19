@@ -1,27 +1,89 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use reqwest::Client as ReqwestClient;
 use rusty_ytdl::{Video, VideoFormat, VideoOptions, VideoQuality, VideoSearchOptions, choose_format};
+use serde_json::Value;
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::state::AudioQuality;
 
-/// Pre-fetch next track's stream URL when remaining playback time is <= 15 seconds.
+/** Pre-fetch next track's stream URL when remaining playback time is <= 15 seconds. */
 pub const PREFETCH_LEAD_TIME: Duration = Duration::from_secs(15);
 
-/// Conservative TTL for YouTube stream URLs (YouTube URLs typically expire after ~6 hours).
+/** Conservative TTL for YouTube stream URLs (YouTube URLs typically expire after ~6 hours). */
 const STREAM_URL_TTL: Duration = Duration::from_secs(5 * 3600);
 
-/// Target bitrate for Normal quality (128 kbps).
+/** Target bitrate for Normal quality (128 kbps). */
 const NORMAL_TARGET_BITRATE: u64 = 128_000;
 
-/// Target bitrate ceiling for High quality Opus (160 kbps preferred, or highest available).
+/** Target bitrate for High quality (160 kbps preferred). */
 const HIGH_PREFERRED_BITRATE: u64 = 160_000;
 
-/// Resolved direct audio stream metadata returned by [`StreamResolver`].
+/** Upper bound of the preferred High quality bitrate window. */
+const HIGH_MAX_BITRATE: u64 = 192_000;
+
+/** Metadata for an InnerTube player client (used for both requests and stream headers). */
+#[derive(Clone, Copy, Debug)]
+struct InnerTubeClient {
+    client_name: &'static str,
+    client_version: &'static str,
+    header_client_name: &'static str,
+    user_agent: &'static str,
+}
+
+impl InnerTubeClient {
+    const ANDROID_VR: Self = Self {
+        client_name: "ANDROID_VR",
+        client_version: "1.60.19",
+        header_client_name: "28",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+    };
+
+    const IOS: Self = Self {
+        client_name: "IOS",
+        client_version: "7.33",
+        header_client_name: "5",
+        user_agent: "com.apple.iphoneos.music/7.33 (iPhone; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    };
+
+    fn http_headers(&self) -> Vec<(String, String)> {
+        vec![
+            ("User-Agent".to_string(), self.user_agent.to_string()),
+            (
+                "X-YouTube-Client-Name".to_string(),
+                self.header_client_name.to_string(),
+            ),
+            (
+                "X-YouTube-Client-Version".to_string(),
+                self.client_version.to_string(),
+            ),
+        ]
+    }
+}
+
+/// A playable audio candidate extracted from InnerTube `adaptiveFormats`.
+#[derive(Clone, Debug)]
+struct InnertubeCandidate {
+    url: String,
+    format_hint: String,
+    bitrate: u64,
+    content_length: Option<u64>,
+}
+
+fn parse_content_length(value: &Value) -> Option<u64> {
+    match value {
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        Value::Number(n) => n.as_u64(),
+        _ => None,
+    }
+}
+
+/** Resolved direct audio stream metadata returned by [`StreamResolver`]. */
 #[derive(Clone, Debug)]
 pub struct ResolvedStream {
     pub video_id: String,
@@ -50,67 +112,352 @@ impl ResolvedStream {
 /// Opus/WebM fallback, and T-15s background pre-fetching.
 #[derive(Clone, Default)]
 pub struct StreamResolver {
-    prefetched: Arc<Mutex<Option<ResolvedStream>>>,
-    in_flight: Arc<Mutex<Option<String>>>,
-    prefetch_notify: Arc<Notify>,
+    client: ReqwestClient,
+    prefetched: Arc<Mutex<HashMap<String, ResolvedStream>>>,
+    in_flight: Arc<Mutex<HashMap<String, watch::Sender<()>>>>,
 }
 
 impl StreamResolver {
-    /// Creates a new [`StreamResolver`].
-    pub fn new() -> Self {
-        Self::default()
+    /// Creates a new [`StreamResolver`] with a shared `reqwest` HTTP client.
+    pub fn new(client: ReqwestClient) -> Self {
+        Self {
+            client,
+            ..Default::default()
+        }
     }
 
     /// Resolves a direct audio stream URL for `video_id`, returning a pre-fetched
     /// entry if one is already cached and unexpired, or awaiting an in-flight
     /// prefetch for the same `video_id` instead of spawning a duplicate `yt-dlp` process.
     pub async fn resolve(&self, video_id: &str, quality: AudioQuality) -> Result<ResolvedStream> {
-        if let Some(cached) = self.take_prefetched(video_id) {
-            debug!("Using T-15s pre-fetched stream URL for {video_id}");
-            return Ok(cached);
-        }
-
+        let started = Instant::now();
         loop {
-            let notified = self.prefetch_notify.notified();
-            let waiting_on_same = self
-                .in_flight
-                .lock()
-                .ok()
-                .is_some_and(|g| g.as_deref() == Some(video_id));
-            if !waiting_on_same {
-                break;
-            }
+            let pending = {
+                let flights = self.in_flight.lock().ok();
+                if let Some(cached) = self.take_prefetched(video_id) {
+                    debug!("Using pre-fetched stream URL for {video_id}");
+                    info!(video_id = %cached.video_id, resolve_ms = started.elapsed().as_millis() as u64, backend = "cache", "Stream resolved");
+                    return Ok(cached);
+                }
+                flights.as_ref().and_then(|f| f.get(video_id).map(|tx| tx.subscribe()))
+            };
+            let Some(mut pending) = pending else { break };
             debug!("Awaiting in-flight pre-fetch for {video_id}");
-            notified.await;
-            if let Some(cached) = self.take_prefetched(video_id) {
-                debug!("Using completed in-flight pre-fetch for {video_id}");
-                return Ok(cached);
-            }
+            let _ = pending.changed().await;
         }
 
         self.resolve_uncached(video_id, quality).await
     }
 
+    fn take_prefetched(&self, video_id: &str) -> Option<ResolvedStream> {
+        let mut cache = self.prefetched.lock().ok()?;
+        cache.remove(video_id).filter(|stream| !stream.is_expired())
+    }
+
+    /// Sends a POST to the YouTube InnerTube `/player` endpoint to resolve a direct
+    /// audio stream URL purely in Rust (no `yt-dlp.exe`, no `deno.exe`).
+    /// Parses `streamingData.adaptiveFormats` directly from the JSON response,
+    /// preferring audio/mp4 (M4A/AAC) then audio/webm (Opus), skipping
+    /// signatureCipher/cipher and rejecting .m3u8 / manifest.googlevideo.com URLs.
+    /// Retries once with the IOS client context if the ANDROID_VR request yields no result.
+    async fn resolve_via_innertube(
+        &self,
+        video_id: &str,
+        quality: AudioQuality,
+    ) -> Result<ResolvedStream> {
+        let body_av = serde_json::json!({
+            "videoId": video_id,
+            "context": {
+                "client": {
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.60.19",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "androidSdkVersion": 32,
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        });
+
+        let body_ios = serde_json::json!({
+            "videoId": video_id,
+            "context": {
+                "client": {
+                    "clientName": "IOS",
+                    "clientVersion": "7.33",
+                    "deviceMake": "iPhone",
+                    "deviceModel": "iPhone",
+                    "osName": "iOS",
+                    "osVersion": "17_0",
+                    "androidSdkVersion": 0,
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        });
+
+        // Attempt 1: ANDROID_VR (single POST, bind response, check status, parse JSON).
+        let av_client = InnerTubeClient::ANDROID_VR;
+        let response_av = self
+            .client
+            .post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", av_client.user_agent)
+            .header("X-YouTube-Client-Name", av_client.header_client_name)
+            .header("X-YouTube-Client-Version", av_client.client_version)
+            .body(body_av.to_string())
+            .timeout(std::time::Duration::from_secs(6))
+            .send()
+            .await
+            .context("InnerTube player ANDROID_VR request timed out or failed")?;
+
+        let status_av = response_av.status();
+
+        if status_av.is_success() {
+            let json_av = response_av
+                .json::<Value>()
+                .await
+                .context("Failed to parse InnerTube player JSON")?;
+            return self
+                .parse_innertube_formats(json_av, video_id, quality, &av_client)
+                .await;
+        }
+
+        // ANDROID_VR failed; try IOS fallback (attempt 2).
+        let ios_client = InnerTubeClient::IOS;
+        let response_ios = self
+            .client
+            .post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("User-Agent", ios_client.user_agent)
+            .header("X-YouTube-Client-Name", ios_client.header_client_name)
+            .header("X-YouTube-Client-Version", ios_client.client_version)
+            .body(body_ios.to_string())
+            .timeout(std::time::Duration::from_secs(6))
+            .send()
+            .await
+            .context("InnerTube player IOS request timed out or failed")?;
+
+        let status_ios = response_ios.status();
+
+        if status_ios.is_success() {
+            let json_ios = response_ios
+                .json::<Value>()
+                .await
+                .context("Failed to parse InnerTube player JSON")?;
+            return self
+                .parse_innertube_formats(json_ios, video_id, quality, &ios_client)
+                .await;
+        }
+
+        // Both attempts failed
+        warn!(
+            "InnerTube ANDROID_VR returned {} and IOS returned {} for {}",
+            status_av, status_ios, video_id
+        );
+        Err(anyhow::anyhow!(
+            "InnerTube player both ANDROID_VR and IOS failed for {}",
+            video_id
+        ))
+    }
+
+    /// Shared format-parsing logic for InnerTube JSON responses.
+    async fn parse_innertube_formats(
+        &self,
+        json: Value,
+        video_id: &str,
+        quality: AudioQuality,
+        client: &InnerTubeClient,
+    ) -> Result<ResolvedStream> {
+        let started = Instant::now();
+
+        // Collect all valid audio candidates from adaptiveFormats.
+        let mut candidates: Vec<InnertubeCandidate> = Vec::new();
+
+        if let Some(formats) = json
+            .get("streamingData")
+            .and_then(|s| s.get("adaptiveFormats"))
+            .and_then(|a| a.as_array())
+        {
+            for fmt_val in formats {
+                let Some(fmt) = fmt_val.as_object() else {
+                    continue;
+                };
+
+                // Skip formats protected by signatureCipher / cipher keys.
+                if fmt.contains_key("signatureCipher") || fmt.contains_key("cipher") {
+                    continue;
+                }
+
+                let url = fmt.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let lower = url.to_ascii_lowercase();
+
+                // Reject manifest / HLS URLs and non-HTTP(S) URLs.
+                if lower.contains(".m3u8") || lower.contains("manifest.googlevideo.com") {
+                    continue;
+                }
+                if !lower.starts_with("http://") && !lower.starts_with("https://") {
+                    continue;
+                }
+
+                // Accept audio-only formats; reject progressive video muxes.
+                let mime_lower = fmt
+                    .get("mimeType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if !mime_lower.starts_with("audio/") {
+                    continue;
+                }
+
+                let is_mp4 = mime_lower.contains("mp4") || mime_lower.contains("m4a");
+                let is_webm = mime_lower.contains("webm");
+                if !is_mp4 && !is_webm {
+                    continue;
+                }
+                let format_hint = if is_mp4 { "m4a" } else { "webm" }.to_string();
+
+                let bitrate = fmt
+                    .get("averageBitrate")
+                    .or_else(|| fmt.get("bitrate"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+
+                let content_length = fmt.get("contentLength").and_then(parse_content_length);
+
+                candidates.push(InnertubeCandidate {
+                    url: url.to_string(),
+                    format_hint,
+                    bitrate,
+                    content_length,
+                });
+            }
+        }
+
+        // Select the best candidate using the shared quality bitrate logic.
+        let selected = Self::select_innertube_by_quality(&candidates, quality).ok_or_else(|| {
+            anyhow::anyhow!("No playable audio format found in InnerTube response for {video_id}")
+        })?;
+
+        let InnertubeCandidate {
+            url,
+            format_hint,
+            bitrate,
+            content_length,
+        } = selected;
+
+        let ext = if format_hint == "m4a" {
+            "m4a".to_string()
+        } else {
+            "webm".to_string()
+        };
+
+        let content_length = content_length.or_else(|| {
+            json.get("streamingData")
+                .and_then(|s| s.get("contentLength"))
+                .and_then(parse_content_length)
+        });
+
+        let protocol = "https".to_string();
+
+        info!(
+            "Resolved {video_id} via InnerTube ({}) in {:?}: hint={format_hint}, bitrate={bitrate}, content_length={content_length:?}",
+            client.client_name,
+            started.elapsed(),
+            format_hint = format_hint,
+            bitrate = bitrate,
+            content_length = content_length
+        );
+
+        Ok(ResolvedStream {
+            video_id: video_id.to_string(),
+            url,
+            format_hint: format_hint.clone(),
+            protocol,
+            ext,
+            content_length,
+            bitrate,
+            http_headers: client.http_headers(),
+            resolved_at: Instant::now(),
+        })
+    }
+
+    /// Selects the best InnerTube audio candidate using the shared quality logic:
+    /// - High: closest to 160 kbps within the 128–192 kbps window, else highest overall.
+    /// - Normal: bitrate closest to 128 kbps (min abs_diff).
+    fn select_innertube_by_quality(
+        candidates: &[InnertubeCandidate],
+        quality: AudioQuality,
+    ) -> Option<InnertubeCandidate> {
+        if candidates.is_empty() {
+            return None;
+        }
+
+        match quality {
+            AudioQuality::High => candidates
+                .iter()
+                .filter(|c| (NORMAL_TARGET_BITRATE..=HIGH_MAX_BITRATE).contains(&c.bitrate))
+                .min_by_key(|c| c.bitrate.abs_diff(HIGH_PREFERRED_BITRATE))
+                .or_else(|| candidates.iter().max_by_key(|c| c.bitrate))
+                .cloned(),
+            AudioQuality::Normal => candidates
+                .iter()
+                .min_by_key(|c| c.bitrate.abs_diff(NORMAL_TARGET_BITRATE))
+                .cloned(),
+        }
+    }
+
     /// Forces a fresh stream URL resolution for `video_id` (used on HTTP 403/410 re-resolve).
-    /// Tries `yt-dlp` first (stays current with YouTube player JS) and falls back to `rusty_ytdl`.
+    /// Tries InnerTube fast-path first, then `yt-dlp`, then `rusty_ytdl`.
     pub async fn resolve_uncached(
         &self,
         video_id: &str,
         quality: AudioQuality,
     ) -> Result<ResolvedStream> {
+        let started = Instant::now();
         self.invalidate_prefetch(video_id);
 
-        match resolve_via_ytdlp(video_id, quality).await {
-            Ok(stream) => Ok(stream),
+        // 1) Try InnerTube fast-path (no yt-dlp/deno cold start).
+        match self.resolve_via_innertube(video_id, quality).await {
+            Ok(stream) => {
+                info!(resolve_ms = started.elapsed().as_millis() as u64, backend = "innertube", "Stream resolved");
+                Ok(stream)
+            }
             Err(primary_err) => {
-                warn!("yt-dlp failed for {video_id} ({primary_err}); trying rusty_ytdl fallback");
-                match self.resolve_via_rusty_ytdl(video_id, quality).await {
-                    Ok(stream) => Ok(stream),
-                    Err(fallback_err) => {
-                        warn!("rusty_ytdl fallback also failed for {video_id}: {fallback_err}");
-                        Err(anyhow::anyhow!(
-                            "Failed to resolve stream for {video_id}: yt-dlp=({primary_err}); rusty_ytdl=({fallback_err})"
-                        ))
+                warn!("InnerTube fast-path failed for {video_id} ({primary_err}); trying yt-dlp fallback");
+                // 2) Try yt-dlp fallback.
+                match resolve_via_ytdlp(video_id, quality).await {
+                    Ok(stream) => {
+                        info!(resolve_ms = started.elapsed().as_millis() as u64, backend = "yt-dlp", "Stream resolved");
+                        Ok(stream)
+                    }
+                    Err(yt_dlp_err) => {
+                        warn!(
+                            "yt-dlp failed for {video_id} ({}); trying rusty_ytdl fallback",
+                            yt_dlp_err
+                        );
+                        // 3) Try rusty_ytdl fallback.
+                        match self.resolve_via_rusty_ytdl(video_id, quality).await {
+                            Ok(stream) => {
+                                info!(resolve_ms = started.elapsed().as_millis() as u64, backend = "rusty_ytdl", "Stream resolved");
+                                Ok(stream)
+                            }
+                            Err(fallback_err) => {
+                                warn!(
+                                    "rusty_ytdl fallback also failed for {video_id}: {fallback_err}"
+                                );
+                                Err(anyhow::anyhow!(
+                                    "Failed to resolve stream for {video_id}: innertube=({primary_err}); yt-dlp=({yt_dlp_err}); rusty_ytdl=({fallback_err})"
+                                ))
+                            }
+                        }
                     }
                 }
             }
@@ -198,65 +545,51 @@ impl StreamResolver {
             return;
         }
 
-        if let Ok(guard) = self.prefetched.lock() {
-            if let Some(existing) = guard.as_ref() {
-                if existing.video_id == video_id && !existing.is_expired() {
-                    return;
-                }
-            }
-        }
-
         {
             let Ok(mut in_flight) = self.in_flight.lock() else {
                 return;
             };
-            if in_flight.as_deref() == Some(video_id) {
+            let Ok(cache) = self.prefetched.lock() else {
+                return;
+            };
+            if in_flight.contains_key(video_id)
+                || cache.get(video_id).is_some_and(|stream| !stream.is_expired())
+            {
                 return;
             }
-            *in_flight = Some(video_id.to_string());
+            let (tx, _) = watch::channel(());
+            in_flight.insert(video_id.to_string(), tx);
         }
 
         let resolver = self.clone();
         let target_id = video_id.to_string();
         handle.spawn(async move {
             debug!("Pre-fetching stream URL for {target_id}");
-            match resolver.resolve_uncached(&target_id, quality).await {
-                Ok(stream) => {
-                    if let Ok(mut guard) = resolver.prefetched.lock() {
-                        *guard = Some(stream);
-                    }
-                }
-                Err(err) => {
-                    warn!("Pre-fetch failed for {target_id}: {err}");
-                }
-            }
+            let result = resolver.resolve_uncached(&target_id, quality).await;
             if let Ok(mut in_flight) = resolver.in_flight.lock() {
-                if in_flight.as_deref() == Some(target_id.as_str()) {
-                    *in_flight = None;
+                match result {
+                    Ok(stream) => {
+                        if let Ok(mut cache) = resolver.prefetched.lock() {
+                            cache.retain(|_, entry| !entry.is_expired());
+                            if cache.len() >= 8 {
+                                if let Some(oldest) = cache.iter().min_by_key(|(_, entry)| entry.resolved_at).map(|(id, _)| id.clone()) {
+                                    cache.remove(&oldest);
+                                }
+                            }
+                            cache.insert(target_id.clone(), stream);
+                        }
+                    }
+                    Err(err) => warn!("Pre-fetch failed for {target_id}: {err}"),
                 }
+                in_flight.remove(&target_id);
             }
-            resolver.prefetch_notify.notify_waiters();
         });
     }
 
     /// Clears any cached pre-fetched stream for `video_id`.
     pub fn invalidate_prefetch(&self, video_id: &str) {
         if let Ok(mut guard) = self.prefetched.lock() {
-            if guard.as_ref().is_some_and(|s| s.video_id == video_id) {
-                *guard = None;
-            }
-        }
-    }
-
-    fn take_prefetched(&self, video_id: &str) -> Option<ResolvedStream> {
-        let mut guard = self.prefetched.lock().ok()?;
-        let matches = guard
-            .as_ref()
-            .is_some_and(|s| s.video_id == video_id && !s.is_expired());
-        if matches {
-            guard.take()
-        } else {
-            None
+            guard.remove(video_id);
         }
     }
 }
@@ -323,6 +656,8 @@ fn select_best_audio_format(
         })
 }
 
+/// Prefers streams closest to 160 kbps within 128-192 kbps for High (else highest
+/// available), and closest to 128 kbps for Normal.
 fn pick_by_quality<'a>(candidates: &[&'a VideoFormat], quality: AudioQuality) -> Option<&'a VideoFormat> {
     if candidates.is_empty() {
         return None;
@@ -331,18 +666,15 @@ fn pick_by_quality<'a>(candidates: &[&'a VideoFormat], quality: AudioQuality) ->
     let bitrate_of = |f: &&VideoFormat| f.average_bitrate.unwrap_or(f.bitrate);
 
     match quality {
-        AudioQuality::High => {
-            // Prefer streams in the 128-160 kbps sweet spot, otherwise highest available.
-            candidates
-                .iter()
-                .copied()
-                .filter(|f| {
-                    let br = bitrate_of(f);
-                    (NORMAL_TARGET_BITRATE..=HIGH_PREFERRED_BITRATE).contains(&br)
-                })
-                .max_by_key(bitrate_of)
-                .or_else(|| candidates.iter().copied().max_by_key(bitrate_of))
-        }
+        AudioQuality::High => candidates
+            .iter()
+            .copied()
+            .filter(|f| {
+                let br = bitrate_of(f);
+                (NORMAL_TARGET_BITRATE..=HIGH_MAX_BITRATE).contains(&br)
+            })
+            .min_by_key(|f| bitrate_of(f).abs_diff(HIGH_PREFERRED_BITRATE))
+            .or_else(|| candidates.iter().copied().max_by_key(bitrate_of)),
         AudioQuality::Normal => candidates
             .iter()
             .copied()
@@ -449,6 +781,8 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
             format_selector,
             "--no-playlist",
             "--no-warnings",
+            "--extractor-args",
+            "youtube:player_client=android_vr,android",
             "--print",
             "%(protocol)s\t%(ext)s\t%(abr)s\t%(filesize)s\t%(http_headers)j\t%(url)s",
             &watch_url,
@@ -642,5 +976,464 @@ mod tests {
             Duration::from_secs(175),
             Duration::from_secs(180)
         ));
+    }
+
+    fn test_resolver() -> StreamResolver {
+        StreamResolver::new(ReqwestClient::new())
+    }
+
+    #[tokio::test]
+    async fn innertube_prefers_mp4_over_webm() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio.webm",
+                        "mimeType": "audio/webm; codecs=opus",
+                        "averageBitrate": 160000
+                    },
+                    {
+                        "url": "https://example.com/audio.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        let stream = result.unwrap();
+        assert_eq!(stream.format_hint, "m4a");
+        assert_eq!(stream.url, "https://example.com/audio.m4a");
+    }
+
+    #[tokio::test]
+    async fn innertube_skips_signature_cipher() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_ciphered.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "signatureCipher": "s=abc",
+                        "averageBitrate": 128000
+                    },
+                    {
+                        "url": "https://example.com/audio_clean.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        let stream = result.unwrap();
+        assert_eq!(stream.url, "https://example.com/audio_clean.m4a");
+    }
+
+    #[tokio::test]
+    async fn innertube_skips_cipher_key() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_ciphered.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "cipher": "s=abc",
+                        "averageBitrate": 128000
+                    },
+                    {
+                        "url": "https://example.com/audio_clean.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        let stream = result.unwrap();
+        assert_eq!(stream.url, "https://example.com/audio_clean.m4a");
+    }
+
+    #[tokio::test]
+    async fn innertube_does_not_reject_url_containing_cipher() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_cipher_named.m4a?cipher=1",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        assert_eq!(
+            result.unwrap().url,
+            "https://example.com/audio_cipher_named.m4a?cipher=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn innertube_rejects_m3u8_and_manifest() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio.m3u8",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    },
+                    {
+                        "url": "https://manifest.googlevideo.com/api/manifest",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    },
+                    {
+                        "url": "https://example.com/audio_valid.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        let stream = result.unwrap();
+        assert_eq!(stream.url, "https://example.com/audio_valid.m4a");
+    }
+
+    #[tokio::test]
+    async fn innertube_high_quality_prefers_sweet_spot() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_low.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 64000
+                    },
+                    {
+                        "url": "https://example.com/audio_high.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 256000
+                    },
+                    {
+                        "url": "https://example.com/audio_sweet.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::High, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        let stream = result.unwrap();
+        assert_eq!(stream.url, "https://example.com/audio_sweet.m4a");
+    }
+
+    #[tokio::test]
+    async fn innertube_normal_quality_prefers_under_128kbps() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_256.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 256000
+                    },
+                    {
+                        "url": "https://example.com/audio_128.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    },
+                    {
+                        "url": "https://example.com/audio_64.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 64000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        let stream = result.unwrap();
+        assert_eq!(stream.url, "https://example.com/audio_128.m4a");
+    }
+
+    #[tokio::test]
+    async fn innertube_no_playable_format_returns_error() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/video.mp4",
+                        "mimeType": "video/mp4; codecs=avc1.42E01E",
+                        "averageBitrate": 1000000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn innertube_rejects_video_only_mime_types() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/video.mp4",
+                        "mimeType": "video/mp4; codecs=avc1.42E01E,mp4a.40.2",
+                        "averageBitrate": 128000
+                    },
+                    {
+                        "url": "https://example.com/video.webm",
+                        "mimeType": "video/webm; codecs=vp9,opus",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn innertube_bitrate_falls_back_to_bitrate_field() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_low.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "bitrate": 64000
+                    },
+                    {
+                        "url": "https://example.com/audio_target.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "bitrate": 160000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::High, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        let stream = result.unwrap();
+        assert_eq!(stream.url, "https://example.com/audio_target.m4a");
+        assert_eq!(stream.bitrate, 160_000);
+    }
+
+    #[tokio::test]
+    async fn innertube_content_length_parsed_from_chosen_format() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_high.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 256000,
+                        "contentLength": "999999"
+                    },
+                    {
+                        "url": "https://example.com/audio_128.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000,
+                        "contentLength": "123456"
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        let stream = result.unwrap();
+        assert_eq!(stream.url, "https://example.com/audio_128.m4a");
+        assert_eq!(stream.content_length, Some(123_456));
+    }
+
+    #[tokio::test]
+    async fn innertube_content_length_falls_back_to_streaming_data() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "contentLength": "654321",
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_128.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        let stream = result.unwrap();
+        assert_eq!(stream.content_length, Some(654_321));
+    }
+
+    #[tokio::test]
+    async fn innertube_normal_quality_picks_128k_not_lowest() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_32.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 32000
+                    },
+                    {
+                        "url": "https://example.com/audio_192.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 192000
+                    },
+                    {
+                        "url": "https://example.com/audio_128.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap().url, "https://example.com/audio_128.m4a");
+    }
+
+    #[tokio::test]
+    async fn innertube_high_quality_ignores_very_low_bitrate() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_32.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 32000
+                    },
+                    {
+                        "url": "https://example.com/audio_48.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 48000
+                    },
+                    {
+                        "url": "https://example.com/audio_160.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 160000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::High, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap().url, "https://example.com/audio_160.m4a");
+    }
+
+    #[tokio::test]
+    async fn innertube_high_quality_falls_back_to_highest() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_32.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 32000
+                    },
+                    {
+                        "url": "https://example.com/audio_48.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 48000
+                    },
+                    {
+                        "url": "https://example.com/audio_256.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 256000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::High, &InnerTubeClient::ANDROID_VR)
+            .await;
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap().url, "https://example.com/audio_256.m4a");
+    }
+
+    #[tokio::test]
+    async fn innertube_ios_client_uses_id_5_and_matching_headers() {
+        assert_eq!(InnerTubeClient::IOS.header_client_name, "5");
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio_128.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::IOS)
+            .await;
+        assert!(result.is_ok());
+        let stream = result.unwrap();
+        let header = |name: &str| {
+            stream
+                .http_headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(header("X-YouTube-Client-Name"), Some("5"));
+        assert_eq!(header("X-YouTube-Client-Version"), Some("7.33"));
+        assert!(header("User-Agent").is_some_and(|ua| ua.contains("com.apple.iphoneos.music/7.33")));
     }
 }
