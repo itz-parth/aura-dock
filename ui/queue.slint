@@ -1,0 +1,122 @@
+import { ListView } from "std-widgets.slint";
+
+export struct TrackItem {
+    video-id: string,
+    title: string,
+    artist: string,
+    album: string,
+    duration-text: string,
+    duration-secs: float,
+}
+
+export global Theme {
+    in-out property <bool> is-dark: true;
+
+    out property <color> bg-surface: is-dark ? #202020cc : #f3f3f3d8;
+    out property <color> bg-card: is-dark ? #2c2c2cb0 : #ffffffb8;
+    out property <color> bg-card-hover: is-dark ? #383838cc : #ffffffe6;
+    out property <color> bg-input: is-dark ? #181818cc : #ffffffd0;
+    out property <color> border: is-dark ? #ffffff18 : #00000014;
+    out property <color> text-primary: is-dark ? #ffffff : #1a1a1a;
+    out property <color> text-secondary: is-dark ? #a8a8a8 : #5c5c5c;
+    out property <color> accent: is-dark ? #60cdff : #0067c0;
+    out property <color> accent-text: is-dark ? #000000 : #ffffff;
+    out property <color> track-bg: is-dark ? #ffffff26 : #0000001f;
+    out property <color> track-buffered: is-dark ? #ffffff45 : #00000038;
+    out property <color> danger: #e81123;
+}
+
+export component QueueView inherits VerticalLayout {
+    in property <[TrackItem]> queue: [];
+    in property <int> queue-index: 0;
+    callback play-queue-index(int);
+
+    spacing: 8px;
+    padding: 4px;
+
+    HorizontalLayout {
+        height: 24px;
+        Text {
+            text: "Up Next (" + root.queue.length + ")";
+            color: Theme.text-primary;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.queue.length == 0: Rectangle {
+        vertical-stretch: 1;
+        Text {
+            text: "Queue is empty.\nSearch for a track to start playing.";
+            color: Theme.text-secondary;
+            font-size: 13px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.queue.length > 0: ListView {
+        vertical-stretch: 1;
+        for item[idx] in root.queue: Rectangle {
+            height: 52px;
+            border-radius: 6px;
+            background: idx == root.queue-index ? Theme.bg-card-hover : (row-ta.has-hover ? Theme.bg-card : transparent);
+            border-width: idx == root.queue-index ? 1px : 0px;
+            border-color: Theme.accent;
+
+            row-ta := TouchArea {
+                clicked => {
+                    root.play-queue-index(idx);
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 10px;
+
+                // Active track indicator
+                Rectangle {
+                    width: 18px;
+                    Text {
+                        text: idx == root.queue-index ? "▶" : ("" + (idx + 1));
+                        color: idx == root.queue-index ? Theme.accent : Theme.text-secondary;
+                        font-size: 12px;
+                        font-weight: idx == root.queue-index ? 700 : 400;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: item.title;
+                        color: idx == root.queue-index ? Theme.accent : Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: idx == root.queue-index ? 600 : 500;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: item.artist;
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+
+                Text {
+                    text: item.duration-text;
+                    color: Theme.text-secondary;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}

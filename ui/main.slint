@@ -1,0 +1,216 @@
+import { TrackItem, Theme, QueueView } from "queue.slint";
+import { NowPlayingView } from "now_playing.slint";
+import { SearchView } from "search.slint";
+import { SettingsView } from "settings.slint";
+
+export { TrackItem }
+
+export component MainWindow inherits Window {
+    title: "Aura-Dock";
+    width: 380px;
+    height: 540px;
+    no-frame: true;
+    background: transparent;
+
+    // Theme binding
+    in property <bool> is-dark: true;
+    changed is-dark => {
+        Theme.is-dark = root.is-dark;
+    }
+
+    // Active tab: 0=NowPlaying, 1=Search, 2=Queue, 3=Settings
+    in-out property <int> active-tab: 0;
+    in property <string> error-banner: "";
+
+    // Now Playing properties
+    in property <string> track-title: "Nothing Playing";
+    in property <string> track-artist: "Select a track from Search";
+    in property <string> track-album: "";
+    in property <image> album-art;
+    in property <bool> has-album-art: false;
+    in property <int> playback-status: 0;
+    in property <float> position-secs: 0.0;
+    in property <float> duration-secs: 0.0;
+    in property <float> buffered-fraction: 0.0;
+    in property <string> position-text: "0:00";
+    in property <string> duration-text: "0:00";
+    in property <float> volume: 0.8;
+    in property <bool> is-muted: false;
+    in property <bool> shuffle: false;
+    in property <int> repeat-mode: 0;
+
+    // Search & Queue properties
+    in property <[TrackItem]> search-results: [];
+    in property <bool> is-searching: false;
+    in property <[TrackItem]> queue: [];
+    in property <int> queue-index: 0;
+
+    // Settings properties
+    in property <int> theme-mode: 0;
+    in property <bool> launch-on-startup: false;
+    in property <int> audio-quality: 1;
+    in property <bool> has-auth-cookies: false;
+
+    // Callbacks
+    callback toggle-play-pause();
+    callback next-clicked();
+    callback previous-clicked();
+    callback seek-requested(float);
+    callback volume-changed(float);
+    callback toggle-mute();
+    callback toggle-shuffle();
+    callback cycle-repeat();
+    callback search-submitted(string);
+    callback play-search-track(int);
+    callback enqueue-search-track(int);
+    callback play-queue-index(int);
+    callback set-theme-mode(int);
+    callback toggle-startup();
+    callback set-audio-quality(int);
+    callback save-cookies(string);
+    callback clear-cookies();
+    callback dismiss-error();
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 8px;
+        background: Theme.bg-surface;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 10px;
+
+            // Tab Bar
+            HorizontalLayout {
+                height: 32px;
+                spacing: 4px;
+
+                for tab in [
+                    { id: 0, label: "Now Playing" },
+                    { id: 1, label: "Search" },
+                    { id: 2, label: "Queue" },
+                    { id: 3, label: "Settings" },
+                ]: Rectangle {
+                    horizontal-stretch: 1;
+                    border-radius: 6px;
+                    background: root.active-tab == tab.id ? Theme.bg-card-hover : (tab-ta.has-hover ? Theme.bg-card : transparent);
+                    border-width: root.active-tab == tab.id ? 1px : 0px;
+                    border-color: Theme.border;
+
+                    tab-ta := TouchArea {
+                        clicked => { root.active-tab = tab.id; }
+                    }
+
+                    Text {
+                        text: tab.label;
+                        color: root.active-tab == tab.id ? Theme.accent : Theme.text-secondary;
+                        font-size: 12px;
+                        font-weight: root.active-tab == tab.id ? 700 : 500;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Optional Error Banner
+            if root.error-banner != "": Rectangle {
+                height: 28px;
+                border-radius: 6px;
+                background: #e8112333;
+                border-width: 1px;
+                border-color: Theme.danger;
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: root.error-banner;
+                        color: Theme.text-primary;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    TouchArea {
+                        width: 20px;
+                        clicked => { root.dismiss-error(); }
+                        Text {
+                            text: "✕";
+                            color: Theme.text-primary;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // Active View
+            if root.active-tab == 0: NowPlayingView {
+                vertical-stretch: 1;
+                title: root.track-title;
+                artist: root.track-artist;
+                album: root.track-album;
+                album-art: root.album-art;
+                has-album-art: root.has-album-art;
+                playback-status: root.playback-status;
+                position-secs: root.position-secs;
+                duration-secs: root.duration-secs;
+                buffered-fraction: root.buffered-fraction;
+                position-text: root.position-text;
+                duration-text: root.duration-text;
+                volume: root.volume;
+                is-muted: root.is-muted;
+                shuffle: root.shuffle;
+                repeat-mode: root.repeat-mode;
+
+                toggle-play-pause => { root.toggle-play-pause(); }
+                next-clicked => { root.next-clicked(); }
+                previous-clicked => { root.previous-clicked(); }
+                seek-requested(s) => { root.seek-requested(s); }
+                volume-changed(v) => { root.volume-changed(v); }
+                toggle-mute => { root.toggle-mute(); }
+                toggle-shuffle => { root.toggle-shuffle(); }
+                cycle-repeat => { root.cycle-repeat(); }
+            }
+
+            if root.active-tab == 1: SearchView {
+                vertical-stretch: 1;
+                results: root.search-results;
+                is-searching: root.is-searching;
+
+                search-submitted(q) => { root.search-submitted(q); }
+                play-track(idx) => {
+                    root.play-search-track(idx);
+                    root.active-tab = 0;
+                }
+                enqueue-track(idx) => { root.enqueue-search-track(idx); }
+            }
+
+            if root.active-tab == 2: QueueView {
+                vertical-stretch: 1;
+                queue: root.queue;
+                queue-index: root.queue-index;
+
+                play-queue-index(idx) => { root.play-queue-index(idx); }
+            }
+
+            if root.active-tab == 3: SettingsView {
+                vertical-stretch: 1;
+                theme-mode: root.theme-mode;
+                launch-on-startup: root.launch-on-startup;
+                audio-quality: root.audio-quality;
+                has-auth-cookies: root.has-auth-cookies;
+
+                set-theme-mode(m) => { root.set-theme-mode(m); }
+                toggle-startup => { root.toggle-startup(); }
+                set-audio-quality(q) => { root.set-audio-quality(q); }
+                save-cookies(c) => { root.save-cookies(c); }
+                clear-cookies => { root.clear-cookies(); }
+            }
+        }
+    }
+}

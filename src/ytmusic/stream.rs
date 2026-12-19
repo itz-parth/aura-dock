@@ -1,0 +1,653 @@
+use std::future::Future;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::pin::Pin;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use futures_util::StreamExt;
+use reqwest::{Client, StatusCode};
+use symphonia::core::io::MediaSource;
+use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tracing::{debug, warn};
+
+use crate::ytmusic::resolver::ResolvedStream;
+
+/// 3 MB circular byte buffer capacity (matches architecture memory budget).
+pub const BUFFER_CAPACITY: usize = 3 * 1024 * 1024;
+
+/// HTTP Range chunk size (256 KB, within the 256 KB - 512 KB target range).
+pub const CHUNK_SIZE: usize = 256 * 1024;
+
+/// Maximum consecutive transient network retries before triggering re-resolve or erroring.
+const MAX_CHUNK_RETRIES: usize = 3;
+const MAX_RE_RESOLVES: usize = 2;
+
+/// Callback invoked when a stream URL returns HTTP 403/410 or drops persistently,
+/// allowing the Async Controller to re-resolve a fresh URL for `video_id`.
+pub type ReResolveFn = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<ResolvedStream>> + Send>> + Send + Sync,
+>;
+
+struct RingBufferState {
+    buf: Vec<u8>,
+    head: usize,
+    len: usize,
+    buffer_start_offset: u64,
+    read_offset: u64,
+    total_len: Option<u64>,
+    eof: bool,
+    error: Option<String>,
+    generation: u64,
+    closed: bool,
+}
+
+impl RingBufferState {
+    fn new(capacity: usize, total_len: Option<u64>) -> Self {
+        Self {
+            buf: vec![0u8; capacity],
+            head: 0,
+            len: 0,
+            buffer_start_offset: 0,
+            read_offset: 0,
+            total_len,
+            eof: false,
+            error: None,
+            generation: 0,
+            closed: false,
+        }
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    fn buffer_end_offset(&self) -> u64 {
+        self.buffer_start_offset + self.len as u64
+    }
+
+    #[inline]
+    fn unread_bytes(&self) -> usize {
+        self.buffer_end_offset().saturating_sub(self.read_offset) as usize
+    }
+
+    /// Appends `data` to the circular buffer, preserving unread bytes and advancing `head`
+    /// only over already-consumed bytes if needed.
+    fn push_bytes(&mut self, data: &[u8]) {
+        let cap = self.capacity();
+        if cap == 0 || data.is_empty() {
+            return;
+        }
+        debug_assert!(data.len() <= cap - self.unread_bytes());
+
+        let old_len = self.len;
+        let new_len = old_len + data.len();
+        if new_len > cap {
+            let overflow = new_len - cap;
+            self.head = (self.head + overflow) % cap;
+            self.buffer_start_offset += overflow as u64;
+            self.len = cap;
+            let write_idx = (self.head + (cap - data.len())) % cap;
+            self.copy_in(write_idx, data);
+        } else {
+            let write_idx = (self.head + old_len) % cap;
+            self.len = new_len;
+            self.copy_in(write_idx, data);
+        }
+    }
+
+    fn copy_in(&mut self, start_idx: usize, data: &[u8]) {
+        let cap = self.capacity();
+        let first = (cap - start_idx).min(data.len());
+        self.buf[start_idx..start_idx + first].copy_from_slice(&data[..first]);
+        if first < data.len() {
+            let rem = data.len() - first;
+            self.buf[..rem].copy_from_slice(&data[first..]);
+        }
+    }
+
+    /// Reads up to `out.len()` unread bytes starting at `self.read_offset`.
+    fn read_available(&mut self, out: &mut [u8]) -> usize {
+        let avail = self.unread_bytes();
+        let to_copy = out.len().min(avail);
+        if to_copy == 0 {
+            return 0;
+        }
+
+        let cap = self.capacity();
+        let rel = (self.read_offset - self.buffer_start_offset) as usize;
+        let start_idx = (self.head + rel) % cap;
+        let first = (cap - start_idx).min(to_copy);
+        out[..first].copy_from_slice(&self.buf[start_idx..start_idx + first]);
+        if first < to_copy {
+            let rem = to_copy - first;
+            out[first..to_copy].copy_from_slice(&self.buf[..rem]);
+        }
+        self.read_offset += to_copy as u64;
+        to_copy
+    }
+}
+
+struct SharedStream {
+    state: Mutex<RingBufferState>,
+    cv: Condvar,
+    seek_notify: Notify,
+}
+
+/// Seekable synchronous `Read + Seek` media source backed by an async `reqwest` HTTP Range
+/// fetcher and a 3 MB circular byte buffer.
+pub struct HttpRangeMediaSource {
+    shared: Arc<SharedStream>,
+}
+
+impl HttpRangeMediaSource {
+    /// Creates a new `HttpRangeMediaSource` and spawns its background HTTP Range fetcher
+    /// on the provided Tokio runtime `handle`.
+    pub fn new(
+        handle: &Handle,
+        client: Client,
+        video_id: String,
+        initial_stream: ResolvedStream,
+        re_resolve: Option<ReResolveFn>,
+    ) -> Self {
+        Self::with_capacity(
+            handle,
+            client,
+            video_id,
+            initial_stream,
+            re_resolve,
+            BUFFER_CAPACITY,
+        )
+    }
+
+    /// Creates a new `HttpRangeMediaSource` with a custom circular buffer capacity.
+    pub fn with_capacity(
+        handle: &Handle,
+        client: Client,
+        video_id: String,
+        initial_stream: ResolvedStream,
+        re_resolve: Option<ReResolveFn>,
+        buffer_capacity: usize,
+    ) -> Self {
+        let shared = Arc::new(SharedStream {
+            state: Mutex::new(RingBufferState::new(
+                buffer_capacity.max(CHUNK_SIZE),
+                initial_stream.content_length,
+            )),
+            cv: Condvar::new(),
+            seek_notify: Notify::new(),
+        });
+
+        let fetcher_shared = Arc::clone(&shared);
+        handle.spawn(async move {
+            run_fetcher(fetcher_shared, client, video_id, initial_stream.url, re_resolve).await;
+        });
+
+        Self { shared }
+    }
+
+    /// Returns the total byte length if known.
+    pub fn total_len(&self) -> Option<u64> {
+        self.shared
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.total_len)
+    }
+
+    /// Returns the fraction of the stream currently buffered ahead of `read_offset` (0.0..=1.0).
+    pub fn buffered_fraction(&self) -> f32 {
+        let Ok(state) = self.shared.state.lock() else {
+            return 0.0;
+        };
+        if let Some(total) = state.total_len.filter(|&t| t > 0) {
+            (state.buffer_end_offset() as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            (state.unread_bytes() as f32 / state.capacity().max(1) as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+impl Drop for HttpRangeMediaSource {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.closed = true;
+        }
+        self.shared.cv.notify_all();
+        self.shared.seek_notify.notify_waiters();
+    }
+}
+
+impl Read for HttpRangeMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "Stream mutex poisoned"))?;
+
+        loop {
+            if state.closed {
+                return Ok(0);
+            }
+
+            if state.unread_bytes() > 0 {
+                let n = state.read_available(buf);
+                self.shared.cv.notify_all();
+                return Ok(n);
+            }
+
+            if state.eof {
+                return Ok(0);
+            }
+
+            if let Some(err) = &state.error {
+                return Err(io::Error::new(io::ErrorKind::Other, err.clone()));
+            }
+
+            state = self
+                .shared
+                .cv
+                .wait(state)
+                .map_err(|_| io::Error::new(io::ErrorKind::Other, "Stream condvar poisoned"))?;
+        }
+    }
+}
+
+impl Seek for HttpRangeMediaSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "Stream mutex poisoned"))?;
+
+        let target: i64 = match pos {
+            SeekFrom::Start(offset) => i64::try_from(offset)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Seek offset overflow"))?,
+            SeekFrom::Current(delta) => (state.read_offset as i64)
+                .checked_add(delta)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Seek offset overflow"))?,
+            SeekFrom::End(delta) => {
+                let total = state.total_len.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Cannot seek from end when stream length is unknown",
+                    )
+                })?;
+                (total as i64)
+                    .checked_add(delta)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Seek offset overflow"))?
+            }
+        };
+
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot seek before byte 0",
+            ));
+        }
+
+        let target = target as u64;
+
+        // Fast path: target is already inside our 3 MB circular buffer (0 ms network latency).
+        if target >= state.buffer_start_offset && target <= state.buffer_end_offset() {
+            state.read_offset = target;
+            self.shared.cv.notify_all();
+            return Ok(target);
+        }
+
+        // Cache miss: reset buffer at `target`, bump generation, and wake the async fetcher.
+        state.generation = state.generation.wrapping_add(1);
+        state.head = 0;
+        state.len = 0;
+        state.buffer_start_offset = target;
+        state.read_offset = target;
+        state.eof = state.total_len.map_or(false, |total| target >= total);
+        state.error = None;
+
+        self.shared.cv.notify_all();
+        self.shared.seek_notify.notify_waiters();
+
+        Ok(target)
+    }
+}
+
+impl MediaSource for HttpRangeMediaSource {
+    fn is_seekable(&self) -> bool {
+        self.total_len().is_some()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.total_len()
+    }
+}
+
+async fn run_fetcher(
+    shared: Arc<SharedStream>,
+    client: Client,
+    video_id: String,
+    mut current_url: String,
+    re_resolve: Option<ReResolveFn>,
+) {
+    let mut retries = 0usize;
+    let mut re_resolves = 0usize;
+
+    loop {
+        let (fetch_offset, total_len, generation, closed, eof) = {
+            let Ok(state) = shared.state.lock() else {
+                return;
+            };
+            (
+                state.buffer_end_offset(),
+                state.total_len,
+                state.generation,
+                state.closed,
+                state.eof,
+            )
+        };
+
+        if closed {
+            return;
+        }
+
+        if eof || total_len.map_or(false, |total| fetch_offset >= total) {
+            if let Ok(mut state) = shared.state.lock() {
+                if state.generation == generation {
+                    state.eof = true;
+                    shared.cv.notify_all();
+                }
+            }
+            // Park until a seek or drop happens.
+            shared.seek_notify.notified().await;
+            continue;
+        }
+
+        // Wait until the circular buffer has room for at least some data before issuing a Range GET.
+        wait_for_buffer_space(&shared, generation).await;
+
+        let range_end = match total_len {
+            Some(total) if total > 0 => (fetch_offset + CHUNK_SIZE as u64 - 1).min(total - 1),
+            _ => fetch_offset + CHUNK_SIZE as u64 - 1,
+        };
+        let range_header = format!("bytes={fetch_offset}-{range_end}");
+
+        let fetch_fut = fetch_range_chunk(&shared, &client, &current_url, &range_header, generation);
+        let result = tokio::select! {
+            res = fetch_fut => res,
+            _ = shared.seek_notify.notified() => {
+                retries = 0;
+                continue;
+            }
+        };
+
+        match result {
+            Ok(ChunkOutcome::Completed { total_bytes, reached_eof }) => {
+                retries = 0;
+                if let Ok(mut state) = shared.state.lock() {
+                    if state.generation == generation {
+                        if let Some(total) = total_bytes {
+                            state.total_len = Some(total);
+                        }
+                        if reached_eof
+                            || state
+                                .total_len
+                                .map_or(false, |t| state.buffer_end_offset() >= t)
+                        {
+                            state.eof = true;
+                        }
+                        shared.cv.notify_all();
+                    }
+                }
+            }
+            Ok(ChunkOutcome::StaleGeneration) => {
+                retries = 0;
+            }
+            Err(FetchError::ExpiredUrl(status)) => {
+                warn!("HTTP {status} for {video_id} at offset {fetch_offset}; attempting re-resolve");
+                if let Some(ref resolver_fn) = re_resolve {
+                    match (resolver_fn)(video_id.clone()).await {
+                        Ok(new_stream) => {
+                            debug!("Re-resolved stream URL for {video_id}");
+                            current_url = new_stream.url;
+                            retries = 0;
+                            continue;
+                        }
+                        Err(err) => {
+                            set_fatal_error(
+                                &shared,
+                                generation,
+                                format!("Failed to re-resolve expired stream URL: {err}"),
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    set_fatal_error(
+                        &shared,
+                        generation,
+                        format!("Stream URL expired (HTTP {status}) without re-resolver"),
+                    );
+                    return;
+                }
+            }
+            Err(FetchError::Transient(msg)) => {
+                retries += 1;
+                warn!(
+                    "Transient stream error for {video_id} (attempt {retries}/{MAX_CHUNK_RETRIES}): {msg}"
+                );
+                if retries >= MAX_CHUNK_RETRIES {
+                    if re_resolves < MAX_RE_RESOLVES {
+                        if let Some(ref resolver_fn) = re_resolve {
+                            re_resolves += 1;
+                            if let Ok(new_stream) = (resolver_fn)(video_id.clone()).await {
+                                current_url = new_stream.url;
+                                retries = 0;
+                                continue;
+                            }
+                        }
+                    }
+                    set_fatal_error(&shared, generation, msg);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(250 * retries as u64)).await;
+            }
+            Err(FetchError::Fatal(msg)) => {
+                set_fatal_error(&shared, generation, msg);
+                return;
+            }
+        }
+    }
+}
+
+async fn wait_for_buffer_space(shared: &Arc<SharedStream>, generation: u64) {
+    loop {
+        let has_space = {
+            let Ok(state) = shared.state.lock() else {
+                return;
+            };
+            if state.closed || state.generation != generation {
+                return;
+            }
+            state.capacity().saturating_sub(state.unread_bytes()) >= 16 * 1024
+        };
+        if has_space {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+enum ChunkOutcome {
+    Completed {
+        total_bytes: Option<u64>,
+        reached_eof: bool,
+    },
+    StaleGeneration,
+}
+
+enum FetchError {
+    ExpiredUrl(StatusCode),
+    Transient(String),
+    Fatal(String),
+}
+
+async fn fetch_range_chunk(
+    shared: &Arc<SharedStream>,
+    client: &Client,
+    url: &str,
+    range_header: &str,
+    generation: u64,
+) -> std::result::Result<ChunkOutcome, FetchError> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(FetchError::Fatal(format!(
+            "Invalid stream URL (len={})",
+            url.len()
+        )));
+    }
+    let response = client
+        .get(url)
+        .header(reqwest::header::RANGE, range_header)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_builder() {
+                FetchError::Fatal(format!("Invalid stream URL / HTTP builder error: {e}"))
+            } else {
+                FetchError::Transient(format!("HTTP request error: {e}"))
+            }
+        })?;
+
+    let status = response.status();
+    if status == StatusCode::FORBIDDEN || status == StatusCode::GONE {
+        return Err(FetchError::ExpiredUrl(status));
+    }
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        return Ok(ChunkOutcome::Completed {
+            total_bytes: None,
+            reached_eof: true,
+        });
+    }
+    if !status.is_success() {
+        return Err(FetchError::Transient(format!("Unexpected HTTP status: {status}")));
+    }
+
+    let total_bytes = parse_content_range_total(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+    );
+
+    let mut stream = response.bytes_stream();
+    let mut received_any = false;
+
+    while let Some(item) = stream.next().await {
+        let chunk = item.map_err(|e| FetchError::Transient(format!("Stream read error: {e}")))?;
+        if chunk.is_empty() {
+            continue;
+        }
+        received_any = true;
+
+        let mut offset = 0usize;
+        while offset < chunk.len() {
+            let written = {
+                let Ok(mut state) = shared.state.lock() else {
+                    return Ok(ChunkOutcome::StaleGeneration);
+                };
+                if state.closed || state.generation != generation {
+                    return Ok(ChunkOutcome::StaleGeneration);
+                }
+                if let Some(total) = total_bytes {
+                    state.total_len = Some(total);
+                }
+                let free = state.capacity().saturating_sub(state.unread_bytes());
+                if free > 0 {
+                    let n = free.min(chunk.len() - offset);
+                    state.push_bytes(&chunk[offset..offset + n]);
+                    shared.cv.notify_all();
+                    n
+                } else {
+                    0
+                }
+            };
+
+            if written == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            } else {
+                offset += written;
+            }
+        }
+    }
+
+    Ok(ChunkOutcome::Completed {
+        total_bytes,
+        reached_eof: !received_any,
+    })
+}
+
+fn set_fatal_error(shared: &Arc<SharedStream>, generation: u64, msg: String) {
+    if let Ok(mut state) = shared.state.lock() {
+        if state.generation == generation {
+            state.error = Some(msg);
+            shared.cv.notify_all();
+        }
+    }
+}
+
+/// Parses `bytes start-end/total` from an HTTP `Content-Range` header.
+fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
+    let value = header?.trim();
+    let (_, total_str) = value.split_once('/')?;
+    if total_str == "*" {
+        return None;
+    }
+    total_str.trim().parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_buffer_wrap_and_in_buffer_seek() {
+        let mut rb = RingBufferState::new(16, Some(24));
+        rb.push_bytes(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(rb.unread_bytes(), 10);
+
+        let mut out = [0u8; 6];
+        assert_eq!(rb.read_available(&mut out), 6);
+        assert_eq!(out, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(rb.read_offset, 6);
+
+        // Push 10 more bytes; total capacity is 16, so oldest 4 consumed bytes are overwritten.
+        rb.push_bytes(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+        assert_eq!(rb.buffer_start_offset, 4);
+        assert_eq!(rb.buffer_end_offset(), 20);
+        assert_eq!(rb.unread_bytes(), 14);
+
+        let mut out2 = [0u8; 14];
+        assert_eq!(rb.read_available(&mut out2), 14);
+        assert_eq!(
+            out2,
+            [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        );
+    }
+
+    #[test]
+    fn parse_content_range_header() {
+        assert_eq!(
+            parse_content_range_total(Some("bytes 0-262143/1048576")),
+            Some(1_048_576)
+        );
+        assert_eq!(parse_content_range_total(Some("bytes 0-100/*")), None);
+        assert_eq!(parse_content_range_total(None), None);
+    }
+}

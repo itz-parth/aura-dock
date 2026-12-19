@@ -1,0 +1,7 @@
+/target
+*.pdb
+*.log
+auth.bin
+config.toml
+.DS_Store
+Thumbs.db

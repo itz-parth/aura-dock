@@ -1,0 +1,74 @@
+[package]
+name = "rust-ytm-widget"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight Windows 11 YouTube Music taskbar flyout widget"
+build = "build.rs"
+
+[dependencies]
+# GUI Framework (Slint Software Renderer)
+slint = { version = "1.8", default-features = false, features = ["backend-winit", "renderer-software", "compat-1-2", "raw-window-handle-06"] }
+
+# Win32 & Windowing
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+tray-icon = "0.19"
+window-vibrancy = "0.5"
+raw-window-handle = "0.6"
+
+# Async Runtime & HTTP
+tokio = { version = "1.40", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+futures-util = "0.3"
+bytes = "1.7"
+
+# YouTube Music API & Stream Resolution
+ytmapi-rs = "0.2"
+rusty_ytdl = { version = "0.7", default-features = false, features = ["rustls-tls"] }
+
+# Real-Time Audio Pipeline
+symphonia = { version = "0.5", features = ["isomp4", "aac", "mkv", "ogg", "vorbis", "mp3"] }
+cpal = "0.15"
+ringbuf = "0.4"
+rubato = "0.15"
+crossbeam-channel = "0.5"
+
+# OS Media Controls
+souvlaki = "0.8"
+
+# Image Processing & Caching
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+lru = "0.12"
+
+# Config, Registry & Logging
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+directories = "5.0"
+winreg = "0.52"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+
+# Utilities
+anyhow = "1.0"
+thiserror = "1.0"
+rand = "0.8"
+
+[build-dependencies]
+slint-build = "1.8"
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"      # Optimize aggressively for binary size
+lto = true           # Full Link-Time Optimization across crates
+codegen-units = 1    # Better dead-code elimination
+strip = true         # Strip debug symbols from final .exe
+panic = "abort"      # Remove stack unwinding tables

@@ -1,0 +1,161 @@
+import { ListView, LineEdit } from "std-widgets.slint";
+import { TrackItem, Theme } from "queue.slint";
+
+export component SearchView inherits VerticalLayout {
+    in property <[TrackItem]> results: [];
+    in property <bool> is-searching: false;
+    in-out property <string> query-text: "";
+
+    callback search-submitted(string);
+    callback play-track(int);
+    callback enqueue-track(int);
+
+    spacing: 10px;
+    padding: 4px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        height: 36px;
+
+        search-input := LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "Search songs, artists, albums...";
+            text <=> root.query-text;
+            accepted(text) => {
+                root.search-submitted(text);
+            }
+        }
+
+        Rectangle {
+            width: 68px;
+            border-radius: 6px;
+            background: search-btn.has-hover ? Theme.accent : Theme.bg-card;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            search-btn := TouchArea {
+                clicked => {
+                    root.search-submitted(root.query-text);
+                }
+            }
+
+            Text {
+                text: root.is-searching ? "..." : "Search";
+                color: search-btn.has-hover ? Theme.accent-text : Theme.text-primary;
+                font-size: 12px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if root.is-searching: Text {
+        text: "Searching YouTube Music...";
+        color: Theme.text-secondary;
+        font-size: 12px;
+        horizontal-alignment: center;
+    }
+
+    if !root.is-searching && root.results.length == 0: Rectangle {
+        vertical-stretch: 1;
+        Text {
+            text: "Type a query and press Enter to search\n(up to 25 results).";
+            color: Theme.text-secondary;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.results.length > 0: ListView {
+        vertical-stretch: 1;
+        for item[idx] in root.results: Rectangle {
+            height: 54px;
+            border-radius: 6px;
+            background: row-ta.has-hover ? Theme.bg-card-hover : Theme.bg-card;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            row-ta := TouchArea {
+                clicked => {
+                    root.play-track(idx);
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: item.title;
+                        color: Theme.text-primary;
+                        font-size: 13px;
+                        font-weight: 500;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: item.artist + (item.duration-text != "" ? " · " + item.duration-text : "");
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+
+                // Play button
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: play-ta.has-hover ? Theme.accent : transparent;
+
+                    play-ta := TouchArea {
+                        clicked => {
+                            root.play-track(idx);
+                        }
+                    }
+
+                    Text {
+                        text: "▶";
+                        color: play-ta.has-hover ? Theme.accent-text : Theme.text-primary;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // Enqueue button
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: enq-ta.has-hover ? Theme.accent : transparent;
+
+                    enq-ta := TouchArea {
+                        clicked => {
+                            root.enqueue-track(idx);
+                        }
+                    }
+
+                    Text {
+                        text: "+";
+                        color: enq-ta.has-hover ? Theme.accent-text : Theme.text-primary;
+                        font-size: 15px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
