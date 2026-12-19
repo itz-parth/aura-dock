@@ -83,6 +83,26 @@ fn parse_content_length(value: &Value) -> Option<u64> {
     }
 }
 
+/// Returns a concise, user-actionable error when an InnerTube `/player` response reports a
+/// non-OK `playabilityStatus` (for example `LOGIN_REQUIRED` or `ERROR`).
+fn innertube_playability_error(json: &Value) -> Option<String> {
+    let status_obj = json.get("playabilityStatus")?;
+    let status = status_obj
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("UNKNOWN");
+    if status == "OK" {
+        return None;
+    }
+    let reason = status_obj
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("no reason provided");
+    Some(format!("InnerTube playabilityStatus={status}: {reason}"))
+}
+
 /** Resolved direct audio stream metadata returned by [`StreamResolver`]. */
 #[derive(Clone, Debug)]
 pub struct ResolvedStream {
@@ -213,7 +233,7 @@ impl StreamResolver {
             .header("X-YouTube-Client-Name", av_client.header_client_name)
             .header("X-YouTube-Client-Version", av_client.client_version)
             .body(body_av.to_string())
-            .timeout(std::time::Duration::from_secs(6))
+            .timeout(Duration::from_secs(4))
             .send()
             .await
             .context("InnerTube player ANDROID_VR request timed out or failed")?;
@@ -240,7 +260,7 @@ impl StreamResolver {
             .header("X-YouTube-Client-Name", ios_client.header_client_name)
             .header("X-YouTube-Client-Version", ios_client.client_version)
             .body(body_ios.to_string())
-            .timeout(std::time::Duration::from_secs(6))
+            .timeout(Duration::from_secs(4))
             .send()
             .await
             .context("InnerTube player IOS request timed out or failed")?;
@@ -277,6 +297,14 @@ impl StreamResolver {
         client: &InnerTubeClient,
     ) -> Result<ResolvedStream> {
         let started = Instant::now();
+
+        // A non-OK playability status (e.g. LOGIN_REQUIRED, age/region restriction, or
+        // bot check) means no playable formats will be present. Return immediately with
+        // the exact reason so the caller can fall through to yt-dlp.
+        if let Some(err) = innertube_playability_error(&json) {
+            warn!("{err}");
+            return Err(anyhow::anyhow!(err));
+        }
 
         // Collect all valid audio candidates from adaptiveFormats.
         let mut candidates: Vec<InnertubeCandidate> = Vec::new();
@@ -766,8 +794,8 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
 
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
         let format_selector = match quality {
-            AudioQuality::High => "bestaudio[ext=m4a][protocol=https]/140[protocol=https]/bestaudio[acodec^=mp4a][protocol=https]/bestaudio[protocol=https]",
-            AudioQuality::Normal => "140[protocol=https]/bestaudio[ext=m4a][abr<=140][protocol=https]/bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]",
+            AudioQuality::High => "bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]/bestaudio[protocol!=m3u8_native][protocol!=m3u8]",
+            AudioQuality::Normal => "bestaudio[ext=m4a][abr<=140][protocol=https]/bestaudio[abr<=140][protocol=https]/bestaudio[protocol=https]/bestaudio[protocol!=m3u8_native][protocol!=m3u8]",
         };
 
         let ytdlp_path = find_executable("yt-dlp.exe", "yt-dlp.yt-dlp");
@@ -781,8 +809,6 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
             format_selector,
             "--no-playlist",
             "--no-warnings",
-            "--extractor-args",
-            "youtube:player_client=android_vr,android",
             "--print",
             "%(protocol)s\t%(ext)s\t%(abr)s\t%(filesize)s\t%(http_headers)j\t%(url)s",
             &watch_url,
@@ -818,16 +844,24 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
             )
         })?;
 
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_last_line = last_non_empty_line(&stderr);
+        let stderr_suffix = || {
+            stderr_last_line
+                .map(|line| format!(" (stderr: {line})"))
+                .unwrap_or_default()
+        };
+
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("yt-dlp exited with {}: {}", output.status, stderr.trim());
+            let detail = stderr_last_line.unwrap_or("no stderr output");
+            anyhow::bail!("yt-dlp exited with {}: {detail}", output.status);
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let line = stdout
             .lines()
             .find(|l| !l.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("yt-dlp returned empty output"))?;
+            .ok_or_else(|| anyhow::anyhow!("yt-dlp returned empty output{}", stderr_suffix()))?;
 
         let mut parts = line.splitn(6, '\t');
         let protocol = parts.next().unwrap_or("").trim();
@@ -840,7 +874,11 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
         let http_headers = parse_flat_json_headers(headers_json);
 
         if !is_direct_stream_url(url) {
-            anyhow::bail!("yt-dlp returned an invalid or manifest URL (len={})", url.len());
+            anyhow::bail!(
+                "yt-dlp returned an invalid or manifest URL (len={}){}",
+                url.len(),
+                stderr_suffix()
+            );
         }
 
         let format_hint = if ext.eq_ignore_ascii_case("webm") {
@@ -870,6 +908,14 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
     })
     .await
     .context("yt-dlp blocking task panicked")?
+}
+
+/// Returns the last non-empty, trimmed line of process output (e.g. yt-dlp `stderr`).
+fn last_non_empty_line(text: &str) -> Option<&str> {
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
 }
 
 /// Parses a flat JSON string object (such as `yt-dlp`'s `%(http_headers)j` output) into
@@ -949,6 +995,64 @@ mod tests {
         assert!(!is_direct_stream_url("https://example.com/audio.M3U8?x=1"));
         assert!(!is_direct_stream_url("https://manifest.googlevideo.com/path"));
         assert!(!is_direct_stream_url("file:///audio.m4a"));
+    }
+
+    #[test]
+    fn last_non_empty_line_skips_trailing_blank_lines() {
+        assert_eq!(
+            last_non_empty_line("line one\nERROR: Sign in to confirm you're not a bot\n \r\n\n"),
+            Some("ERROR: Sign in to confirm you're not a bot")
+        );
+        assert_eq!(last_non_empty_line("single line"), Some("single line"));
+        assert_eq!(last_non_empty_line(" \n\t\r\n"), None);
+        assert_eq!(last_non_empty_line(""), None);
+    }
+
+    #[test]
+    fn playability_status_error_formats_status_and_reason() {
+        let json = serde_json::json!({
+            "playabilityStatus": {
+                "status": "LOGIN_REQUIRED",
+                "reason": "Sign in to confirm you're not a bot"
+            }
+        });
+        assert_eq!(
+            innertube_playability_error(&json).as_deref(),
+            Some("InnerTube playabilityStatus=LOGIN_REQUIRED: Sign in to confirm you're not a bot")
+        );
+
+        let ok = serde_json::json!({ "playabilityStatus": { "status": "OK" } });
+        assert_eq!(innertube_playability_error(&ok), None);
+    }
+
+    #[tokio::test]
+    async fn innertube_playability_status_error_surfaces_reason() {
+        let resolver = test_resolver();
+        let json = serde_json::json!({
+            "playabilityStatus": {
+                "status": "UNPLAYABLE",
+                "reason": "This video is not available in your country"
+            },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "url": "https://example.com/audio.m4a",
+                        "mimeType": "audio/mp4; codecs=mp4a.40.2",
+                        "averageBitrate": 128000
+                    }
+                ]
+            }
+        });
+        let result = resolver
+            .parse_innertube_formats(json, "test_video", AudioQuality::Normal, &InnerTubeClient::ANDROID_VR)
+            .await;
+        let err = result.expect_err("non-OK playabilityStatus must fail");
+        let message = err.to_string();
+        assert!(message.contains("UNPLAYABLE"), "unexpected error: {message}");
+        assert!(
+            message.contains("This video is not available in your country"),
+            "missing playability reason: {message}"
+        );
     }
 
     #[test]
