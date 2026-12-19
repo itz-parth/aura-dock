@@ -1017,6 +1017,7 @@ fn apply_state_to_windows(
         AudioQuality::High => 1,
     });
     window.set_has_auth_cookies(state.has_auth_cookies);
+    window.set_auth_feedback(state.auth_feedback.as_deref().unwrap_or("").into());
     window.set_error_banner(state.error_banner.as_deref().unwrap_or("").into());
 }
 
