@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 
+use crate::ui::pill::Rect;
+
 pub const FLYOUT_LOGICAL_WIDTH: f32 = 396.0;
 pub const FLYOUT_LOGICAL_HEIGHT: f32 = 580.0;
 const MARGIN_LOGICAL: f32 = 12.0;
@@ -335,10 +337,11 @@ mod win32 {
         /// Shows and positions the flyout directly above `anchor_rect` (e.g. the taskbar pill),
         /// anchored at `x = anchor_rect.left`, `y = anchor_rect.top - flyout_h - margin`,
         /// clamped to the monitor's `rcWork`.
-        pub fn show_anchored_to_rect(&self, anchor_rect: RECT) {
+        pub fn show_anchored_to_rect(&self, anchor_rect: Rect) {
+            let anchor: RECT = anchor_rect.into();
             // SAFETY: Win32 monitor/window calls on the main UI thread.
             unsafe {
-                let hmon = MonitorFromRect(&anchor_rect, MONITOR_DEFAULTTONEAREST);
+                let hmon = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
                 let mut info = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                     ..Default::default()
@@ -355,11 +358,11 @@ mod win32 {
 
                 let min_x = rc.left + margin;
                 let max_x = (rc.right - phys_w - margin).max(min_x);
-                let x = anchor_rect.left.clamp(min_x, max_x);
+                let x = anchor.left.clamp(min_x, max_x);
 
                 let min_y = rc.top + margin;
                 let max_y = (rc.bottom - phys_h - margin).max(min_y);
-                let y = (anchor_rect.top - phys_h - margin).clamp(min_y, max_y);
+                let y = (anchor.top - phys_h - margin).clamp(min_y, max_y);
 
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -454,7 +457,7 @@ mod win32 {
 
         /// Toggles flyout visibility anchored to `anchor_rect` (e.g. taskbar pill click),
         /// respecting the 150ms `WA_INACTIVE` debounce so clicking the pill closes cleanly.
-        pub fn toggle_anchored_to_rect(&self, anchor_rect: RECT) {
+        pub fn toggle_anchored_to_rect(&self, anchor_rect: Rect) {
             let (is_visible, can_reopen) = self
                 .shared
                 .lock()
@@ -507,6 +510,10 @@ impl FlyoutWindow {
         }
     }
 
+    pub fn show_anchored_to_rect(&self, _anchor_rect: Rect) {
+        self.show_at_cursor();
+    }
+
     pub fn hide(&self) {
         if let Ok(mut guard) = self.shared.lock() {
             guard.is_visible = false;
@@ -526,6 +533,20 @@ impl FlyoutWindow {
             self.hide();
         } else if can_reopen {
             self.show_at_cursor();
+        }
+    }
+
+    pub fn toggle_anchored_to_rect(&self, anchor_rect: Rect) {
+        let (is_visible, can_reopen) = self
+            .shared
+            .lock()
+            .map(|g| (g.is_visible, should_reopen_after_hide(g.last_hidden_at, Instant::now())))
+            .unwrap_or((false, true));
+
+        if is_visible {
+            self.hide();
+        } else if can_reopen {
+            self.show_anchored_to_rect(anchor_rect);
         }
     }
 

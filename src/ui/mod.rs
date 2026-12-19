@@ -118,7 +118,7 @@ struct UiCache {
     status: PlaybackStatus,
     search_results: Vec<TrackMetadata>,
     playlist_results: Vec<PlaylistSummary>,
-    search_art_len: usize,
+    search_art_urls: Vec<String>,
     queue: Vec<TrackMetadata>,
     last_art_ptr: Option<Arc<[u8]>>,
     last_up_next_art_ptr: Option<Arc<[u8]>>,
@@ -162,7 +162,7 @@ pub fn run_ui(
         status: initial_state.status,
         search_results: Vec::new(),
         playlist_results: Vec::new(),
-        search_art_len: 0,
+        search_art_urls: Vec::new(),
         queue: Vec::new(),
         last_art_ptr: None,
         last_up_next_art_ptr: None,
@@ -405,6 +405,12 @@ pub fn run_ui(
         .ok();
 
     // Queue window creation on winit; attach Win32 hooks once the event loop creates both HWNDs.
+    // Create the flyout off-screen so it cannot flash visibly before `FlyoutWindow::attach`
+    // hides it (the first show methods position it explicitly).
+    #[cfg(windows)]
+    window
+        .window()
+        .set_position(slint::PhysicalPosition::new(-32000, -32000));
     window
         .show()
         .map_err(|e| anyhow::anyhow!("Failed to show MainWindow to initialize HWND: {e}"))?;
@@ -478,15 +484,19 @@ pub fn run_ui(
 
     // Lightweight 1 Hz Win32-only keeper (zero Slint redraws, zero watch polling) so clicking the
     // Windows 11 taskbar never buries the pill behind `Shell_TrayWnd`, and fullscreen exit restores it.
+    // It also drains idle theme/layout dirty flags (WM_SETTINGCHANGE / WM_DISPLAYCHANGE /
+    // WM_DPICHANGED) while the state timer is paused at 0 Hz, and picks up pending state updates.
     let pill_keeper_timer = Rc::new(Timer::default());
     {
         let pill_win_c = Rc::clone(&pill_win);
         let cache_c = Rc::clone(&cache);
+        let sync_c = Rc::clone(&sync_state);
         pill_keeper_timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
             let show_pill = cache_c.borrow().config.show_taskbar_pill;
             if let Some(ref pw) = *pill_win_c.borrow() {
                 pw.sync_visibility(show_pill);
             }
+            (sync_c.borrow_mut())(false);
         });
     }
 
@@ -956,7 +966,12 @@ fn apply_state_to_windows(
         SearchMode::Playlists => 1,
     });
 
-    let art_dirty = cache.search_art_len != state.search_art.len();
+    let current_art_urls: Vec<String> = state
+        .search_art
+        .iter()
+        .map(|(url, _)| url.clone())
+        .collect();
+    let art_dirty = cache.search_art_urls != current_art_urls;
     let art_map = build_art_lookup(state);
     if cache.search_results != state.search_results || art_dirty {
         cache.search_results = state.search_results.clone();
@@ -977,7 +992,7 @@ fn apply_state_to_windows(
             .collect();
         window.set_playlist_results(ModelRc::new(VecModel::from(items)));
     }
-    cache.search_art_len = state.search_art.len();
+    cache.search_art_urls = current_art_urls;
 
     if cache.queue != state.queue || art_dirty {
         cache.queue = state.queue.clone();

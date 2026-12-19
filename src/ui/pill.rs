@@ -594,16 +594,16 @@ mod win32 {
             }
         }
 
-        /// Returns the current screen `RECT` of the pill for anchoring the flyout above it.
-        pub fn pill_rect(&self) -> Option<RECT> {
+        /// Returns the current screen rect of the pill for anchoring the flyout above it.
+        pub fn pill_rect(&self) -> Option<Rect> {
             let mut rc = RECT::default();
             // SAFETY: `self.hwnd` is valid on the UI thread.
             unsafe {
                 if GetWindowRect(self.hwnd, &mut rc).is_ok() && rc.right > rc.left && rc.bottom > rc.top {
-                    return Some(rc);
+                    return Some(rc.into());
                 }
             }
-            self.last_rect.lock().ok().and_then(|g| *g)
+            self.last_rect.lock().ok().and_then(|g| g.map(Into::into))
         }
 
         pub fn is_visible(&self) -> bool {
@@ -656,6 +656,9 @@ impl PillWindow {
         } else {
             self.hide();
         }
+    }
+    pub fn pill_rect(&self) -> Option<Rect> {
+        None
     }
     pub fn is_visible(&self) -> bool {
         self.shared.lock().map(|g| g.is_visible).unwrap_or(false)

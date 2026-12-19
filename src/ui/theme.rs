@@ -45,9 +45,12 @@ pub fn is_immersive_dark_setting_change(lparam: LPARAM) -> bool {
     if lparam.0 == 0 {
         return true;
     }
+    if (lparam.0 as usize) % std::mem::align_of::<u16>() != 0 {
+        return false;
+    }
 
     // SAFETY: Windows passes a null-terminated UTF-16 string pointer in `LPARAM` for `WM_SETTINGCHANGE`
-    // when non-zero (e.g., "ImmersiveColorSet"). We bound the scan to 64 code units.
+    // when non-zero (e.g., "ImmersiveColorSet"). We verify alignment above and bound the scan to 64 code units.
     unsafe {
         let ptr = lparam.0 as *const u16;
         let mut len = 0usize;
