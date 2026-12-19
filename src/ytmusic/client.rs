@@ -5,11 +5,12 @@ use tracing::{debug, warn};
 use ytmapi_rs::auth::noauth::NoAuthToken;
 use ytmapi_rs::auth::BrowserToken;
 use ytmapi_rs::common::{PlaylistID, VideoID, YoutubeID};
-use ytmapi_rs::parse::PlaylistItem;
+use ytmapi_rs::parse::{PlaylistItem, SearchResultPlaylist};
+use ytmapi_rs::query::search::{PlaylistsFilter, SearchQuery};
 use ytmapi_rs::query::GetWatchPlaylistQuery;
 use ytmapi_rs::YtMusic;
 
-use crate::state::TrackMetadata;
+use crate::state::{PlaylistSummary, TrackMetadata};
 
 /// Hard cap on search results to keep memory usage bounded.
 pub const MAX_SEARCH_RESULTS: usize = 25;
@@ -39,12 +40,14 @@ impl YtMusicClient {
     }
 
     /// Reconfigures authentication using an optional DPAPI-decrypted cookie string.
+    #[allow(dead_code)]
     pub async fn set_cookies(&mut self, cookies: Option<&str>) -> Result<()> {
         self.session = Self::build_session(cookies).await?;
         Ok(())
     }
 
     /// Returns `true` if the client is currently using cookie authentication.
+    #[allow(dead_code)]
     pub fn is_authenticated(&self) -> bool {
         matches!(self.session, YtSession::Authenticated(_))
     }
@@ -151,6 +154,46 @@ impl YtMusicClient {
         Ok(tracks)
     }
 
+    /// Searches YouTube Music playlists for `query`, capped at `MAX_SEARCH_RESULTS` (25).
+    /// Searches YouTube Music playlists for `query`, capped at `MAX_SEARCH_RESULTS` (25).
+    pub async fn search_playlists(&self, query: &str) -> Result<Vec<PlaylistSummary>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let q = SearchQuery::new(trimmed).with_filter(PlaylistsFilter);
+        let results = match &self.session {
+            YtSession::Unauthenticated(yt) => yt.query(q).await,
+            YtSession::Authenticated(yt) => yt.query(q).await,
+        }
+        .with_context(|| format!("YTMusic playlist search failed for '{trimmed}'"))?;
+
+        let playlists = results
+            .into_iter()
+            .filter_map(|result| match result {
+                SearchResultPlaylist::Community(p) => Some(PlaylistSummary {
+                    playlist_id: p.playlist_id.get_raw().to_string(),
+                    title: p.title,
+                    author: p.author,
+                    track_count: None,
+                    thumbnail_url: select_best_thumbnail(&p.thumbnails),
+                }),
+                SearchResultPlaylist::Featured(p) => Some(PlaylistSummary {
+                    playlist_id: p.playlist_id.get_raw().to_string(),
+                    title: p.title,
+                    author: p.author,
+                    track_count: parse_track_count(&p.songs),
+                    thumbnail_url: select_best_thumbnail(&p.thumbnails),
+                }),
+                SearchResultPlaylist::Podcast(_) | _ => None,
+            })
+            .take(MAX_SEARCH_RESULTS)
+            .collect();
+
+        Ok(playlists)
+    }
+
     /// Fetches YouTube Music "Up Next" / Radio tracks seeded by `video_id`.
     pub async fn get_watch_playlist(&self, video_id: &str) -> Result<Vec<TrackMetadata>> {
         let vid = VideoID::from_raw(video_id);
@@ -187,6 +230,13 @@ fn select_best_thumbnail(thumbnails: &[ytmapi_rs::common::Thumbnail]) -> String 
         .unwrap_or_default()
 }
 
+/// Parses `"25 songs"` or `"1,200 tracks"` into an optional track count.
+fn parse_track_count(raw: &str) -> Option<u32> {
+    raw.split_whitespace()
+        .next()
+        .and_then(|tok| tok.replace(',', "").parse::<u32>().ok())
+}
+
 /// Parses `"M:SS"` or `"H:MM:SS"` duration strings into [`Duration`].
 pub fn parse_duration_str(raw: &str) -> Duration {
     let parts: Vec<u64> = raw
@@ -214,5 +264,12 @@ mod tests {
         assert_eq!(parse_duration_str("1:02:30"), Duration::from_secs(3750));
         assert_eq!(parse_duration_str("42"), Duration::from_secs(42));
         assert_eq!(parse_duration_str(""), Duration::ZERO);
+    }
+
+    #[test]
+    fn parses_playlist_track_count() {
+        assert_eq!(parse_track_count("25 songs"), Some(25));
+        assert_eq!(parse_track_count("1,200 songs"), Some(1200));
+        assert_eq!(parse_track_count(""), None);
     }
 }

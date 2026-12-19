@@ -40,19 +40,9 @@ impl OutputControls {
             .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
-    /// Returns the current target volume (`0.0..=1.0`).
-    pub fn volume(&self) -> f32 {
-        f32::from_bits(self.target_volume_bits.load(Ordering::Relaxed))
-    }
-
     /// Sets the paused state.
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
-    }
-
-    /// Returns whether output is paused.
-    pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Acquire)
     }
 
     /// Returns and clears the device-changed flag.
@@ -66,6 +56,8 @@ pub struct AudioOutput {
     _stream: Stream,
     pub sample_rate: u32,
     pub channels: usize,
+    /// Human-readable name of the active output device (e.g. "Headphones (WH-1000XM4)").
+    pub device_name: String,
 }
 
 impl AudioOutput {
@@ -82,6 +74,10 @@ impl AudioOutput {
         let device = host
             .default_output_device()
             .context("No default WASAPI audio output device available")?;
+
+        let device_name = device
+            .name()
+            .unwrap_or_else(|_| "Unknown output device".to_string());
 
         let supported_config = device
             .default_output_config()
@@ -140,6 +136,7 @@ impl AudioOutput {
             _stream: stream,
             sample_rate,
             channels,
+            device_name,
         })
     }
 }

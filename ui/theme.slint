@@ -1,0 +1,36 @@
+export global Theme {
+    in-out property <bool> is-dark: true;
+
+    // Glassmorphic surfaces
+    out property <color> bg-surface: is-dark ? #11131aee : #f4f6fbee;
+    out property <color> bg-header: is-dark ? #ffffff08 : #00000006;
+    out property <color> bg-card: is-dark ? #ffffff0d : #0000000a;
+    out property <color> bg-card-hover: is-dark ? #ffffff18 : #00000014;
+    out property <color> bg-input: is-dark ? #0b0d13cc : #ffffffd8;
+    out property <color> bg-pill: is-dark ? #0f1118cc : #ffffffd8;
+
+    // Borders
+    out property <color> border: is-dark ? #ffffff18 : #00000018;
+    out property <color> border-subtle: is-dark ? #ffffff0f : #0000000f;
+
+    // Typography
+    out property <color> text-primary: is-dark ? #f8fafc : #0f172a;
+    out property <color> text-secondary: is-dark ? #cbd5e1 : #475569;
+    out property <color> text-muted: is-dark ? #64748b : #94a3b8;
+
+    // Cyan-to-Purple Aura accents
+    out property <color> accent-cyan: is-dark ? #38d9ff : #0284c7;
+    out property <color> accent-purple: is-dark ? #a855f7 : #7c3aed;
+    out property <color> accent: accent-cyan;
+    out property <color> accent-text: #ffffff;
+    out property <brush> accent-gradient: @linear-gradient(90deg, accent-cyan 0%, accent-purple 100%);
+    out property <brush> accent-gradient-diag: @linear-gradient(135deg, accent-cyan 0%, accent-purple 100%);
+
+    // Progress & tracks
+    out property <color> track-bg: is-dark ? #ffffff20 : #0000001a;
+    out property <color> track-buffered: is-dark ? #ffffff40 : #00000033;
+
+    // Semantic
+    out property <color> danger: #ef4444;
+    out property <color> danger-bg: #ef444426;
+}

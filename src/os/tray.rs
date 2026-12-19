@@ -1,14 +1,8 @@
-use std::time::{Duration, Instant};
-
 use anyhow::{anyhow, Context, Result};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::state::PlaybackStatus;
-
-/// Debounce window preventing a focus-loss auto-hide from immediately
-/// reopening the flyout on the same taskbar/tray click.
-pub const CLICK_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(150);
 
 const APP_ICO_BYTES: &[u8] = include_bytes!("../../assets/app.ico");
 
@@ -16,26 +10,21 @@ const APP_ICO_BYTES: &[u8] = include_bytes!("../../assets/app.ico");
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleFlyout,
+    ToggleTaskbarPill,
     TogglePlayPause,
     Next,
     Previous,
     Quit,
 }
 
-/// Returns `true` if a tray toggle click should be suppressed because the flyout
-/// was hidden within [`CLICK_TOGGLE_DEBOUNCE`].
-pub fn is_toggle_debounced(last_hidden_at: Option<Instant>) -> bool {
-    last_hidden_at
-        .map(|hidden_at| hidden_at.elapsed() < CLICK_TOGGLE_DEBOUNCE)
-        .unwrap_or(false)
-}
-
-/// Manages the Windows system tray icon, context menu, and click-toggle debounce.
+/// Manages the Windows system tray icon and context menu.
 pub struct SystemTray {
     tray_icon: TrayIcon,
     show_hide_item: MenuItem,
+    toggle_pill_item: MenuItem,
     play_pause_item: MenuItem,
     show_hide_id: MenuId,
+    toggle_pill_id: MenuId,
     play_pause_id: MenuId,
     next_id: MenuId,
     previous_id: MenuId,
@@ -44,17 +33,19 @@ pub struct SystemTray {
 
 impl SystemTray {
     /// Creates and registers the system tray icon with `assets/app.ico` and the
-    /// context menu (`Show/Hide`, `Play/Pause`, `Next`, `Previous`, `Quit`).
+    /// context menu (`Show/Hide Flyout`, `Show/Hide Taskbar Pill`, `Play/Pause`, `Next`, `Previous`, `Quit`).
     pub fn new() -> Result<Self> {
         let icon = load_tray_icon()?;
 
         let show_hide_item = MenuItem::new("Show Aura-Dock", true, None);
+        let toggle_pill_item = MenuItem::new("Hide Taskbar Pill", true, None);
         let play_pause_item = MenuItem::new("Play / Pause", true, None);
         let next_item = MenuItem::new("Next Track", true, None);
         let previous_item = MenuItem::new("Previous Track", true, None);
         let quit_item = MenuItem::new("Quit", true, None);
 
         let show_hide_id = show_hide_item.id().clone();
+        let toggle_pill_id = toggle_pill_item.id().clone();
         let play_pause_id = play_pause_item.id().clone();
         let next_id = next_item.id().clone();
         let previous_id = previous_item.id().clone();
@@ -62,7 +53,9 @@ impl SystemTray {
 
         let menu = Menu::new();
         menu.append(&show_hide_item)
-            .context("failed to append Show/Hide menu item")?;
+            .context("failed to append Show/Hide Flyout menu item")?;
+        menu.append(&toggle_pill_item)
+            .context("failed to append Show/Hide Taskbar Pill menu item")?;
         menu.append(&PredefinedMenuItem::separator())
             .context("failed to append separator")?;
         menu.append(&play_pause_item)
@@ -87,8 +80,10 @@ impl SystemTray {
         Ok(Self {
             tray_icon,
             show_hide_item,
+            toggle_pill_item,
             play_pause_item,
             show_hide_id,
+            toggle_pill_id,
             play_pause_id,
             next_id,
             previous_id,
@@ -96,9 +91,8 @@ impl SystemTray {
         })
     }
 
-    /// Drains pending tray icon and context menu events, applying the 150ms
-    /// click-toggle debounce against `last_hidden_at`.
-    pub fn poll_actions(&self, last_hidden_at: Option<Instant>) -> Vec<TrayAction> {
+    /// Drains pending tray icon and context menu events.
+    pub fn poll_actions(&self) -> Vec<TrayAction> {
         let mut actions = Vec::new();
 
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
@@ -108,15 +102,15 @@ impl SystemTray {
                 ..
             } = event
             {
-                if !is_toggle_debounced(last_hidden_at) {
-                    actions.push(TrayAction::ToggleFlyout);
-                }
+                actions.push(TrayAction::ToggleFlyout);
             }
         }
 
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.show_hide_id {
                 actions.push(TrayAction::ToggleFlyout);
+            } else if event.id == self.toggle_pill_id {
+                actions.push(TrayAction::ToggleTaskbarPill);
             } else if event.id == self.play_pause_id {
                 actions.push(TrayAction::TogglePlayPause);
             } else if event.id == self.next_id {
@@ -139,6 +133,16 @@ impl SystemTray {
             "Show Aura-Dock"
         };
         self.show_hide_item.set_text(label);
+    }
+
+    /// Updates the `Show/Hide Taskbar Pill` menu label to reflect pill visibility.
+    pub fn set_pill_visible(&self, visible: bool) {
+        let label = if visible {
+            "Hide Taskbar Pill"
+        } else {
+            "Show Taskbar Pill"
+        };
+        self.toggle_pill_item.set_text(label);
     }
 
     /// Updates the `Play/Pause` menu label to reflect the current playback state.
@@ -266,13 +270,5 @@ mod tests {
         assert_eq!(w, 32);
         assert_eq!(h, 32);
         assert_eq!(rgba.len(), 32 * 32 * 4);
-    }
-
-    #[test]
-    fn debounce_suppresses_recent_hide() {
-        assert!(!is_toggle_debounced(None));
-        assert!(is_toggle_debounced(Some(Instant::now())));
-        let old = Instant::now() - Duration::from_millis(200);
-        assert!(!is_toggle_debounced(Some(old)));
     }
 }

@@ -1,5 +1,7 @@
 fn main() {
     println!("cargo:rerun-if-changed=ui/main.slint");
+    println!("cargo:rerun-if-changed=ui/theme.slint");
+    println!("cargo:rerun-if-changed=ui/pill.slint");
     println!("cargo:rerun-if-changed=ui/now_playing.slint");
     println!("cargo:rerun-if-changed=ui/search.slint");
     println!("cargo:rerun-if-changed=ui/queue.slint");

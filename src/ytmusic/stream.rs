@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -74,6 +75,15 @@ impl RingBufferState {
         self.buffer_end_offset().saturating_sub(self.read_offset) as usize
     }
 
+    #[inline]
+    fn compute_buffered_fraction(&self) -> f32 {
+        if let Some(total) = self.total_len.filter(|&t| t > 0) {
+            (self.buffer_end_offset() as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            (self.unread_bytes() as f32 / self.capacity().max(1) as f32).clamp(0.0, 1.0)
+        }
+    }
+
     /// Appends `data` to the circular buffer, preserving unread bytes and advancing `head`
     /// only over already-consumed bytes if needed.
     fn push_bytes(&mut self, data: &[u8]) {
@@ -135,6 +145,14 @@ struct SharedStream {
     state: Mutex<RingBufferState>,
     cv: Condvar,
     seek_notify: Notify,
+    buffered_bits: Arc<AtomicU32>,
+}
+
+impl SharedStream {
+    fn sync_buffered_fraction(&self, state: &RingBufferState) {
+        let frac = state.compute_buffered_fraction();
+        self.buffered_bits.store(frac.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// Seekable synchronous `Read + Seek` media source backed by an async `reqwest` HTTP Range
@@ -179,6 +197,7 @@ impl HttpRangeMediaSource {
             )),
             cv: Condvar::new(),
             seek_notify: Notify::new(),
+            buffered_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
         });
 
         let fetcher_shared = Arc::clone(&shared);
@@ -198,16 +217,44 @@ impl HttpRangeMediaSource {
             .and_then(|s| s.total_len)
     }
 
+    /// Returns a lock-free `AtomicU32` handle storing `buffered_fraction` (`f32::to_bits`).
+    /// Updated on every chunk write and seek so the decoder thread can read it without locking.
+    #[allow(dead_code)]
+    pub fn buffered_fraction_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.shared.buffered_bits)
+    }
+
     /// Returns the fraction of the stream currently buffered ahead of `read_offset` (0.0..=1.0).
+    #[allow(dead_code)]
     pub fn buffered_fraction(&self) -> f32 {
-        let Ok(state) = self.shared.state.lock() else {
-            return 0.0;
-        };
-        if let Some(total) = state.total_len.filter(|&t| t > 0) {
-            (state.buffer_end_offset() as f32 / total as f32).clamp(0.0, 1.0)
-        } else {
-            (state.unread_bytes() as f32 / state.capacity().max(1) as f32).clamp(0.0, 1.0)
+        f32::from_bits(self.shared.buffered_bits.load(Ordering::Relaxed))
+    }
+
+    /// Returns a lightweight, cloneable handle for reading buffered statistics from another
+    /// thread (e.g. the decoder thread) without retaining the `Read + Seek` source itself.
+    #[allow(dead_code)]
+    pub fn stats(&self) -> StreamStats {
+        StreamStats {
+            shared: Arc::clone(&self.shared),
         }
+    }
+}
+
+/// Cloneable, thread-safe handle exposing buffered-stream statistics.
+///
+/// Obtained via [`HttpRangeMediaSource::stats`]; safe to hold alongside the source because it
+/// only shares the underlying `Arc<SharedStream>`.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct StreamStats {
+    shared: Arc<SharedStream>,
+}
+
+#[allow(dead_code)]
+impl StreamStats {
+    /// Returns the fraction (0.0..=1.0) of the stream buffered ahead of the read cursor.
+    pub fn buffered_fraction(&self) -> f32 {
+        f32::from_bits(self.shared.buffered_bits.load(Ordering::Relaxed))
     }
 }
 
@@ -231,7 +278,7 @@ impl Read for HttpRangeMediaSource {
             .shared
             .state
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "Stream mutex poisoned"))?;
+            .map_err(|_| io::Error::other("Stream mutex poisoned"))?;
 
         loop {
             if state.closed {
@@ -240,6 +287,7 @@ impl Read for HttpRangeMediaSource {
 
             if state.unread_bytes() > 0 {
                 let n = state.read_available(buf);
+                self.shared.sync_buffered_fraction(&state);
                 self.shared.cv.notify_all();
                 return Ok(n);
             }
@@ -249,14 +297,14 @@ impl Read for HttpRangeMediaSource {
             }
 
             if let Some(err) = &state.error {
-                return Err(io::Error::new(io::ErrorKind::Other, err.clone()));
+                return Err(io::Error::other(err.clone()));
             }
 
             state = self
                 .shared
                 .cv
                 .wait(state)
-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "Stream condvar poisoned"))?;
+                .map_err(|_| io::Error::other("Stream condvar poisoned"))?;
         }
     }
 }
@@ -267,7 +315,7 @@ impl Seek for HttpRangeMediaSource {
             .shared
             .state
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "Stream mutex poisoned"))?;
+            .map_err(|_| io::Error::other("Stream mutex poisoned"))?;
 
         let target: i64 = match pos {
             SeekFrom::Start(offset) => i64::try_from(offset)
@@ -300,6 +348,7 @@ impl Seek for HttpRangeMediaSource {
         // Fast path: target is already inside our 3 MB circular buffer (0 ms network latency).
         if target >= state.buffer_start_offset && target <= state.buffer_end_offset() {
             state.read_offset = target;
+            self.shared.sync_buffered_fraction(&state);
             self.shared.cv.notify_all();
             return Ok(target);
         }
@@ -310,8 +359,9 @@ impl Seek for HttpRangeMediaSource {
         state.len = 0;
         state.buffer_start_offset = target;
         state.read_offset = target;
-        state.eof = state.total_len.map_or(false, |total| target >= total);
+        state.eof = state.total_len.is_some_and(|total| target >= total);
         state.error = None;
+        self.shared.sync_buffered_fraction(&state);
 
         self.shared.cv.notify_all();
         self.shared.seek_notify.notify_waiters();
@@ -358,7 +408,7 @@ async fn run_fetcher(
             return;
         }
 
-        if eof || total_len.map_or(false, |total| fetch_offset >= total) {
+        if eof || total_len.is_some_and(|total| fetch_offset >= total) {
             if let Ok(mut state) = shared.state.lock() {
                 if state.generation == generation {
                     state.eof = true;
@@ -399,10 +449,11 @@ async fn run_fetcher(
                         if reached_eof
                             || state
                                 .total_len
-                                .map_or(false, |t| state.buffer_end_offset() >= t)
+                                .is_some_and(|t| state.buffer_end_offset() >= t)
                         {
                             state.eof = true;
                         }
+                        shared.sync_buffered_fraction(&state);
                         shared.cv.notify_all();
                     }
                 }
@@ -572,6 +623,7 @@ async fn fetch_range_chunk(
                 if free > 0 {
                     let n = free.min(chunk.len() - offset);
                     state.push_bytes(&chunk[offset..offset + n]);
+                    shared.sync_buffered_fraction(&state);
                     shared.cv.notify_all();
                     n
                 } else {

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
@@ -25,13 +25,16 @@ use crate::audio::QueueManager;
 use crate::os::smtc::SmtcManager;
 use crate::os::tray::{SystemTray, TrayAction};
 use crate::state::{
-    AppConfig, AudioCommand, AudioEvent, PlaybackStatus, TrackMetadata, UiCommand, UiState,
+    AlbumArtRgba, AppConfig, AudioCommand, AudioEvent, PlaybackStatus, PlaylistSummary, SearchMode,
+    TrackMetadata, UiCommand, UiState,
 };
 use crate::ui::FlyoutController;
 use crate::ytmusic::art_cache::ArtCache;
 use crate::ytmusic::client::YtMusicClient;
 use crate::ytmusic::resolver::StreamResolver;
 use crate::ytmusic::stream::{HttpRangeMediaSource, ReResolveFn};
+
+const MAX_SEARCH_ART_ENTRIES: usize = 25;
 
 thread_local! {
     static MAIN_TRAY: RefCell<Option<SystemTray>> = const { RefCell::new(None) };
@@ -67,6 +70,16 @@ fn update_tray_flyout_visible(visible: bool) {
     });
 }
 
+fn update_tray_pill_visible(visible: bool) {
+    let _ = slint::invoke_from_event_loop(move || {
+        MAIN_TRAY.with(|cell| {
+            if let Some(tray) = cell.borrow().as_ref() {
+                tray.set_pill_visible(visible);
+            }
+        });
+    });
+}
+
 fn poll_tray_on_main_thread(
     flyout_ctrl: FlyoutController,
     ui_cmd_tx: mpsc::Sender<UiCommand>,
@@ -80,12 +93,15 @@ fn poll_tray_on_main_thread(
         let actions = MAIN_TRAY.with(|cell| {
             cell.borrow()
                 .as_ref()
-                .map(|t| t.poll_actions(None))
+                .map(|t| t.poll_actions())
                 .unwrap_or_default()
         });
         for action in actions {
             match action {
                 TrayAction::ToggleFlyout => flyout_ctrl.toggle(),
+                TrayAction::ToggleTaskbarPill => {
+                    let _ = ui_cmd_tx.try_send(UiCommand::ToggleTaskbarPill);
+                }
                 TrayAction::TogglePlayPause => {
                     let _ = ui_cmd_tx.try_send(UiCommand::TogglePlayPause);
                 }
@@ -121,6 +137,7 @@ fn main() -> Result<()> {
         volume: initial_config.volume,
         shuffle: initial_config.shuffle,
         repeat: initial_config.repeat,
+        show_taskbar_pill: initial_config.show_taskbar_pill,
         config: initial_config.clone(),
         has_auth_cookies: has_cookies,
         ..UiState::default()
@@ -146,7 +163,10 @@ fn main() -> Result<()> {
 
     // SystemTray must be created and kept on the main thread that pumps the Win32 message loop.
     match SystemTray::new() {
-        Ok(tray) => MAIN_TRAY.with(|cell| *cell.borrow_mut() = Some(tray)),
+        Ok(tray) => {
+            tray.set_pill_visible(initial_config.show_taskbar_pill);
+            MAIN_TRAY.with(|cell| *cell.borrow_mut() = Some(tray));
+        }
         Err(err) => error!("Failed to initialize system tray icon: {err}"),
     }
 
@@ -183,7 +203,7 @@ fn main() -> Result<()> {
 }
 
 /// Ensures only one instance of Aura-Dock runs per user session.
-/// If another instance is already running, broadcasts `RustYtmWidget_Wake` and returns `Ok(None)`.
+/// If another instance is already running, broadcasts `AuraDock_Wake` and returns `Ok(None)`.
 #[cfg(windows)]
 fn ensure_single_instance() -> Result<Option<SingleInstanceGuard>> {
     use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM};
@@ -194,14 +214,14 @@ fn ensure_single_instance() -> Result<Option<SingleInstanceGuard>> {
     use windows::core::w;
 
     // SAFETY: `CreateMutexW` is called with a static null-terminated wide string literal.
-    let handle = unsafe { CreateMutexW(None, false, w!("Global\\RustYtmWidget_SingleInstance")) }
+    let handle = unsafe { CreateMutexW(None, false, w!("Global\\AuraDock_SingleInstance")) }
         .context("CreateMutexW failed")?;
 
     // SAFETY: `GetLastError` reads thread-local Win32 error immediately after `CreateMutexW`.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe {
             let _ = CloseHandle(handle);
-            let wake_msg = RegisterWindowMessageW(w!("RustYtmWidget_Wake"));
+            let wake_msg = RegisterWindowMessageW(w!("AuraDock_Wake"));
             if wake_msg != 0 {
                 let _ = SendNotifyMessageW(HWND_BROADCAST, wake_msg, WPARAM(0), LPARAM(0));
             }
@@ -273,7 +293,7 @@ async fn run_controller(
     ui_cmd_tx: mpsc::Sender<UiCommand>,
     mut ui_cmd_rx: mpsc::Receiver<UiCommand>,
     ui_state_tx: watch::Sender<UiState>,
-    audio_cmd_tx: Sender<AudioCommand>,
+    audio_cmd_tx: crossbeam_channel::Sender<AudioCommand>,
     audio_event_rx: Receiver<AudioEvent>,
     flyout_ctrl: FlyoutController,
     hwnd_rx: Receiver<isize>,
@@ -312,15 +332,27 @@ async fn run_controller(
     let mut config = initial_config;
     let load_gen = Arc::new(AtomicU64::new(0));
 
-    // Internal channel for async background tasks (search results, art, up-next, stream load)
     enum ControllerMsg {
-        SearchDone {
-            query: String,
+        SongsSearchDone {
+            result: Result<Vec<TrackMetadata>>,
+        },
+        PlaylistsSearchDone {
+            result: Result<Vec<PlaylistSummary>>,
+        },
+        PlaylistOpened {
             result: Result<Vec<TrackMetadata>>,
         },
         ArtLoaded {
             video_id: String,
-            art: crate::state::AlbumArtRgba,
+            art: AlbumArtRgba,
+        },
+        UpNextArtLoaded {
+            url: String,
+            art: AlbumArtRgba,
+        },
+        SearchArtLoaded {
+            url: String,
+            art: AlbumArtRgba,
         },
         UpNextLoaded {
             for_video_id: String,
@@ -328,7 +360,6 @@ async fn run_controller(
         },
         StreamReady {
             gen: u64,
-            track: TrackMetadata,
             source: HttpRangeMediaSource,
             format_hint: String,
         },
@@ -338,20 +369,67 @@ async fn run_controller(
         },
     }
 
-    let (internal_tx, mut internal_rx) = mpsc::channel::<ControllerMsg>(32);
+    let (internal_tx, mut internal_rx) = mpsc::channel::<ControllerMsg>(64);
     let mut tick = tokio::time::interval(Duration::from_millis(40));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let publish_state = |tx: &watch::Sender<UiState>, s: &UiState| {
         let _ = tx.send(s.clone());
+        flyout_ctrl.notify_state_changed();
     };
 
-    let sync_queue_to_state = |q: &QueueManager, s: &mut UiState| {
-        s.queue = q.queue().to_vec();
-        s.queue_index = q.queue_index();
-        s.shuffle = q.shuffle();
-        s.repeat = q.repeat();
-    };
+    let sync_queue_to_state =
+        |q: &QueueManager,
+         s: &mut UiState,
+         art_cache: &Arc<ArtCache>,
+         internal_tx: &mpsc::Sender<ControllerMsg>| {
+            s.queue = q.queue().to_vec();
+            s.queue_index = q.queue_index();
+            s.shuffle = q.shuffle();
+            s.repeat = q.repeat();
+            s.up_next_track = q.peek_next().cloned();
+            if let Some(next) = &s.up_next_track {
+                s.up_next_art = art_cache.get_cached(&next.thumbnail_url);
+                if s.up_next_art.is_none() && !next.thumbnail_url.is_empty() {
+                    let cache = Arc::clone(art_cache);
+                    let tx = internal_tx.clone();
+                    let url = next.thumbnail_url.clone();
+                    tokio::spawn(async move {
+                        if let Ok(art) = cache.get_or_fetch(&url).await {
+                            let _ = tx.send(ControllerMsg::UpNextArtLoaded { url, art }).await;
+                        }
+                    });
+                }
+            } else {
+                s.up_next_art = None;
+            }
+        };
+
+    let fetch_search_thumbnails =
+        |urls: Vec<String>,
+         s: &mut UiState,
+         art_cache: &Arc<ArtCache>,
+         internal_tx: &mpsc::Sender<ControllerMsg>| {
+            s.search_art.clear();
+            for url in urls.into_iter().take(MAX_SEARCH_ART_ENTRIES) {
+                if url.is_empty() {
+                    continue;
+                }
+                if let Some(cached) = art_cache.get_cached(&url) {
+                    if !s.search_art.iter().any(|(u, _)| u == &url) {
+                        s.search_art.push((url, cached));
+                    }
+                } else {
+                    let cache = Arc::clone(art_cache);
+                    let tx = internal_tx.clone();
+                    tokio::spawn(async move {
+                        if let Ok(art) = cache.get_or_fetch(&url).await {
+                            let _ = tx.send(ControllerMsg::SearchArtLoaded { url, art }).await;
+                        }
+                    });
+                }
+            }
+        };
 
     let start_track = |track: TrackMetadata,
                        gen: u64,
@@ -385,28 +463,27 @@ async fn run_controller(
         let client_clone = http_client.clone();
         let tx_stream = internal_tx.clone();
         let h_clone = handle.clone();
-        let track_for_stream = track.clone();
+        let vid = track.video_id.clone();
 
         tokio::spawn(async move {
-            match res_clone.resolve(&track_for_stream.video_id, quality).await {
+            match res_clone.resolve(&vid, quality).await {
                 Ok(resolved) => {
                     let format_hint = resolved.format_hint.clone();
                     let re_res_resolver = Arc::clone(&res_clone);
-                    let re_resolve: ReResolveFn = Arc::new(move |vid: String| {
+                    let re_resolve: ReResolveFn = Arc::new(move |v: String| {
                         let r = Arc::clone(&re_res_resolver);
-                        Box::pin(async move { r.resolve_uncached(&vid, quality).await })
+                        Box::pin(async move { r.resolve_uncached(&v, quality).await })
                     });
                     let source = HttpRangeMediaSource::new(
                         &h_clone,
                         client_clone,
-                        track_for_stream.video_id.clone(),
+                        vid,
                         resolved,
                         Some(re_resolve),
                     );
                     let _ = tx_stream
                         .send(ControllerMsg::StreamReady {
                             gen,
-                            track: track_for_stream,
                             source,
                             format_hint,
                         })
@@ -460,10 +537,13 @@ async fn run_controller(
         tokio::select! {
             Some(cmd) = ui_cmd_rx.recv() => {
                 match cmd {
-                    UiCommand::Search { query } => {
+                    UiCommand::Search { query, mode } => {
                         let trimmed = query.trim().to_string();
+                        state.search_mode = mode;
                         if trimmed.is_empty() {
                             state.search_results.clear();
+                            state.playlist_results.clear();
+                            state.search_art.clear();
                             state.is_searching = false;
                             publish_state(&ui_state_tx, &state);
                             continue;
@@ -475,13 +555,37 @@ async fn run_controller(
                         let yt_clone = Arc::clone(&yt_client);
                         let tx_search = internal_tx.clone();
                         tokio::spawn(async move {
-                            let result = yt_clone.search(&trimmed).await;
-                            let _ = tx_search.send(ControllerMsg::SearchDone { query: trimmed, result }).await;
+                            match mode {
+                                SearchMode::Songs => {
+                                    let result = yt_clone.search(&trimmed).await;
+                                    let _ = tx_search.send(ControllerMsg::SongsSearchDone { result }).await;
+                                }
+                                SearchMode::Playlists => {
+                                    let result = yt_clone.search_playlists(&trimmed).await;
+                                    let _ = tx_search.send(ControllerMsg::PlaylistsSearchDone { result }).await;
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::OpenPlaylist(playlist_id) => {
+                        let trimmed = playlist_id.trim().to_string();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        state.is_searching = true;
+                        state.error_banner = None;
+                        publish_state(&ui_state_tx, &state);
+
+                        let yt_clone = Arc::clone(&yt_client);
+                        let tx_pl = internal_tx.clone();
+                        tokio::spawn(async move {
+                            let result = yt_clone.get_playlist(&trimmed).await;
+                            let _ = tx_pl.send(ControllerMsg::PlaylistOpened { result }).await;
                         });
                     }
                     UiCommand::PlayTrack { track, replace_queue } => {
                         queue.play_track(track.clone(), replace_queue);
-                        sync_queue_to_state(&queue, &mut state);
+                        sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                         let gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
                         let need_up_next = queue.queue().len() <= 1;
                         start_track(
@@ -493,18 +597,30 @@ async fn run_controller(
                     }
                     UiCommand::Enqueue(track) => {
                         queue.enqueue(track);
-                        sync_queue_to_state(&queue, &mut state);
+                        sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                         publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::PlayQueueIndex(idx) => {
                         if let Some(track) = queue.play_index(idx).cloned() {
-                            sync_queue_to_state(&queue, &mut state);
+                            sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                             let gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
                             start_track(
                                 track, gen, &mut state, &config, &mut smtc,
                                 &resolver, &art_cache, &yt_client, &http_client, &internal_tx, &handle,
                                 false,
                             );
+                            publish_state(&ui_state_tx, &state);
+                        }
+                    }
+                    UiCommand::RemoveQueueIndex(idx) => {
+                        if queue.remove_index(idx).is_some() {
+                            sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
+                            publish_state(&ui_state_tx, &state);
+                        }
+                    }
+                    UiCommand::ClearUpcomingQueue => {
+                        if queue.clear_upcoming() > 0 {
+                            sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                             publish_state(&ui_state_tx, &state);
                         }
                     }
@@ -569,7 +685,7 @@ async fn run_controller(
                     }
                     UiCommand::Next => {
                         if let Some(next_track) = queue.advance_next(true).cloned() {
-                            sync_queue_to_state(&queue, &mut state);
+                            sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                             let gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
                             start_track(
                                 next_track, gen, &mut state, &config, &mut smtc,
@@ -591,7 +707,7 @@ async fn run_controller(
                                 let _ = smtc_mgr.update_playback(state.status, Some(Duration::ZERO));
                             }
                         } else if let Some(prev_track) = queue.previous().cloned() {
-                            sync_queue_to_state(&queue, &mut state);
+                            sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                             let gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
                             start_track(
                                 prev_track, gen, &mut state, &config, &mut smtc,
@@ -614,6 +730,7 @@ async fn run_controller(
                         state.volume = clamped;
                         state.is_muted = false;
                         config.volume = clamped;
+                        state.config.volume = clamped;
                         let _ = audio_cmd_tx.send(AudioCommand::SetVolume(clamped));
                         let _ = config::save_config(&config);
                         publish_state(&ui_state_tx, &state);
@@ -627,19 +744,42 @@ async fn run_controller(
                     UiCommand::ToggleShuffle => {
                         let shuffled = queue.toggle_shuffle();
                         config.shuffle = shuffled;
-                        sync_queue_to_state(&queue, &mut state);
+                        state.config.shuffle = shuffled;
+                        sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                         let _ = config::save_config(&config);
                         publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::CycleRepeat => {
                         let repeat = queue.cycle_repeat();
                         config.repeat = repeat;
-                        sync_queue_to_state(&queue, &mut state);
+                        state.config.repeat = repeat;
+                        sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                         let _ = config::save_config(&config);
                         publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::SetFlyoutVisible(visible) => {
                         update_tray_flyout_visible(visible);
+                    }
+                    UiCommand::SetTaskbarPillVisible(visible) => {
+                        state.show_taskbar_pill = visible;
+                        config.show_taskbar_pill = visible;
+                        state.config.show_taskbar_pill = visible;
+                        update_tray_pill_visible(visible);
+                        let _ = config::save_config(&config);
+                        publish_state(&ui_state_tx, &state);
+                    }
+                    UiCommand::ToggleTaskbarPill => {
+                        let visible = !state.show_taskbar_pill;
+                        state.show_taskbar_pill = visible;
+                        config.show_taskbar_pill = visible;
+                        state.config.show_taskbar_pill = visible;
+                        update_tray_pill_visible(visible);
+                        let _ = config::save_config(&config);
+                        publish_state(&ui_state_tx, &state);
+                    }
+                    UiCommand::DismissError => {
+                        state.error_banner = None;
+                        publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::UpdateConfig(new_cfg) => {
                         if new_cfg.launch_on_startup != config.launch_on_startup {
@@ -654,10 +794,14 @@ async fn run_controller(
                         if new_cfg.repeat != config.repeat {
                             queue.set_repeat(new_cfg.repeat);
                         }
+                        if new_cfg.show_taskbar_pill != config.show_taskbar_pill {
+                            update_tray_pill_visible(new_cfg.show_taskbar_pill);
+                        }
                         config = new_cfg;
                         config.volume = config.volume.clamp(0.0, 1.0);
+                        state.show_taskbar_pill = config.show_taskbar_pill;
                         state.config = config.clone();
-                        sync_queue_to_state(&queue, &mut state);
+                        sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                         let _ = config::save_config(&config);
                         publish_state(&ui_state_tx, &state);
                     }
@@ -700,17 +844,60 @@ async fn run_controller(
 
             Some(msg) = internal_rx.recv() => {
                 match msg {
-                    ControllerMsg::SearchDone { query: _, result } => {
+                    ControllerMsg::SongsSearchDone { result } => {
                         state.is_searching = false;
                         match result {
-                            Ok(results) => state.search_results = results,
+                            Ok(results) => {
+                                let urls: Vec<String> = results.iter().map(|t| t.thumbnail_url.clone()).collect();
+                                state.search_results = results;
+                                fetch_search_thumbnails(urls, &mut state, &art_cache, &internal_tx);
+                            }
                             Err(err) => state.error_banner = Some(format!("Search failed: {err}")),
+                        }
+                        publish_state(&ui_state_tx, &state);
+                    }
+                    ControllerMsg::PlaylistsSearchDone { result } => {
+                        state.is_searching = false;
+                        match result {
+                            Ok(results) => {
+                                let urls: Vec<String> = results.iter().map(|p| p.thumbnail_url.clone()).collect();
+                                state.playlist_results = results;
+                                fetch_search_thumbnails(urls, &mut state, &art_cache, &internal_tx);
+                            }
+                            Err(err) => state.error_banner = Some(format!("Playlist search failed: {err}")),
+                        }
+                        publish_state(&ui_state_tx, &state);
+                    }
+                    ControllerMsg::PlaylistOpened { result } => {
+                        state.is_searching = false;
+                        match result {
+                            Ok(tracks) => {
+                                let urls: Vec<String> = tracks.iter().map(|t| t.thumbnail_url.clone()).collect();
+                                state.search_mode = SearchMode::Songs;
+                                state.search_results = tracks;
+                                fetch_search_thumbnails(urls, &mut state, &art_cache, &internal_tx);
+                            }
+                            Err(err) => state.error_banner = Some(format!("Failed to open playlist: {err}")),
                         }
                         publish_state(&ui_state_tx, &state);
                     }
                     ControllerMsg::ArtLoaded { video_id, art } => {
                         if state.current_track.as_ref().map(|t| t.video_id.as_str()) == Some(video_id.as_str()) {
                             state.current_art = Some(art);
+                            publish_state(&ui_state_tx, &state);
+                        }
+                    }
+                    ControllerMsg::UpNextArtLoaded { url, art } => {
+                        if state.up_next_track.as_ref().map(|t| t.thumbnail_url.as_str()) == Some(url.as_str()) {
+                            state.up_next_art = Some(art);
+                            publish_state(&ui_state_tx, &state);
+                        }
+                    }
+                    ControllerMsg::SearchArtLoaded { url, art } => {
+                        if state.search_art.len() < MAX_SEARCH_ART_ENTRIES
+                            && !state.search_art.iter().any(|(u, _)| u == &url)
+                        {
+                            state.search_art.push((url, art));
                             publish_state(&ui_state_tx, &state);
                         }
                     }
@@ -721,11 +908,11 @@ async fn run_controller(
                                 .filter(|t| t.video_id != for_video_id)
                                 .collect();
                             queue.append_up_next(filtered);
-                            sync_queue_to_state(&queue, &mut state);
+                            sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                             publish_state(&ui_state_tx, &state);
                         }
                     }
-                    ControllerMsg::StreamReady { gen, track: _, source, format_hint } => {
+                    ControllerMsg::StreamReady { gen, source, format_hint } => {
                         if load_gen.load(Ordering::SeqCst) == gen {
                             if let Err(err) = audio_cmd_tx.send(AudioCommand::LoadAndPlay { source, format_hint }) {
                                 error!("Failed to send LoadAndPlay to decoder thread: {err}");
@@ -738,7 +925,6 @@ async fn run_controller(
                         }
                     }
                     ControllerMsg::StreamFailed { gen, error } => {
-                        error!("StreamFailed (gen={gen}): {error}");
                         if load_gen.load(Ordering::SeqCst) == gen {
                             state.status = PlaybackStatus::Stopped;
                             state.error_banner = Some(error);
@@ -769,13 +955,14 @@ async fn run_controller(
                 let mut state_dirty = false;
                 while let Ok(ev) = audio_event_rx.try_recv() {
                     match ev {
-                        AudioEvent::PositionUpdate(pos) => {
-                            state.position = pos;
+                        AudioEvent::PositionUpdate { position, buffered_fraction } => {
+                            state.position = position;
+                            state.buffered_fraction = buffered_fraction;
                             if state.status == PlaybackStatus::Buffering {
                                 state.status = PlaybackStatus::Playing;
                             }
                             if let Some(smtc_mgr) = smtc.as_mut() {
-                                let _ = smtc_mgr.update_playback(state.status, Some(pos));
+                                let _ = smtc_mgr.update_playback(state.status, Some(position));
                             }
                             // T-15s pre-fetching for gapless track transition.
                             if let (Some(curr), Some(next)) = (state.current_track.as_ref(), queue.peek_next()) {
@@ -783,10 +970,15 @@ async fn run_controller(
                                     &handle,
                                     &next.video_id,
                                     config.audio_quality,
-                                    pos,
+                                    position,
                                     curr.duration,
                                 );
                             }
+                            state_dirty = true;
+                        }
+                        AudioEvent::OutputInfo { device_name, sample_rate_hz } => {
+                            state.output_device_name = device_name;
+                            state.output_sample_rate_hz = sample_rate_hz;
                             state_dirty = true;
                         }
                         AudioEvent::Buffering(is_buffering) => {
@@ -803,7 +995,7 @@ async fn run_controller(
                         }
                         AudioEvent::TrackEnded => {
                             if let Some(next_track) = queue.advance_next(false).cloned() {
-                                sync_queue_to_state(&queue, &mut state);
+                                sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                                 let gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
                                 start_track(
                                     next_track, gen, &mut state, &config, &mut smtc,

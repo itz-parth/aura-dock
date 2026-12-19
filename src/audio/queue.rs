@@ -67,6 +67,7 @@ impl QueueManager {
     }
 
     /// Returns the bounded playback history (oldest first, newest at back).
+    #[cfg(test)]
     pub fn history(&self) -> &VecDeque<TrackMetadata> {
         &self.history
     }
@@ -118,6 +119,79 @@ impl QueueManager {
             }
             self.enqueue(track);
         }
+    }
+
+    /// Removes the track at `index` from the queue, returning it if present.
+    ///
+    /// Indices after the removed slot shift left, the shuffle order is repaired, and the current
+    /// index is adjusted so it keeps pointing at the same logical track (or the queue end).
+    pub fn remove_index(&mut self, index: usize) -> Option<TrackMetadata> {
+        if index >= self.queue.len() {
+            return None;
+        }
+
+        let removed = self.queue.remove(index);
+
+        // Adjust the current index for the removed slot first so shuffle_pos lookup
+        // matches the updated `self.queue_index`.
+        if index < self.queue_index {
+            self.queue_index -= 1;
+        } else if index == self.queue_index && self.queue_index >= self.queue.len() {
+            // Removed the current track and it was the last one: clamp to the new end.
+            self.queue_index = self.queue.len().saturating_sub(1);
+        }
+        if self.queue.is_empty() {
+            self.queue_index = 0;
+        }
+
+        // Rebuild the shuffle order against the new indices, preserving play order as much as
+        // possible by mapping old indices -> new indices.
+        if self.shuffle {
+            let mut new_order: Vec<usize> = Vec::with_capacity(self.shuffle_order.len());
+            for &old_idx in &self.shuffle_order {
+                let mut new_idx = old_idx;
+                if old_idx > index {
+                    new_idx = old_idx - 1;
+                } else if old_idx == index {
+                    continue; // dropped from the shuffle order
+                }
+                new_order.push(new_idx);
+            }
+            self.shuffle_order = new_order;
+            // Recompute shuffle_pos to point at the current track.
+            self.shuffle_pos = if self.queue.is_empty() {
+                0
+            } else {
+                self.shuffle_order
+                    .iter()
+                    .position(|&idx| idx == self.queue_index)
+                    .unwrap_or(0)
+            };
+        }
+
+        Some(removed)
+    }
+
+    /// Removes every track *after* the current one, keeping the current track playing.
+    /// Returns the number of tracks cleared.
+    pub fn clear_upcoming(&mut self) -> usize {
+        let keep = self.queue_index + 1;
+        let cleared = self.queue.len().saturating_sub(keep);
+        if cleared == 0 {
+            return 0;
+        }
+        self.queue.truncate(keep);
+
+        if self.shuffle {
+            self.shuffle_order.retain(|&idx| idx < keep);
+            self.shuffle_pos = self
+                .shuffle_order
+                .iter()
+                .position(|&idx| idx == self.queue_index)
+                .unwrap_or(0);
+        }
+
+        cleared
     }
 
     /// Jumps to a specific index in the queue.
@@ -393,5 +467,100 @@ mod tests {
         // Tracks 0..=64 were recorded; the oldest 15 (0..=14) should have been evicted.
         assert_eq!(q.history().front().unwrap().video_id, "15");
         assert_eq!(q.history().back().unwrap().video_id, "64");
+    }
+
+    #[test]
+    fn remove_index_shifts_later_tracks_and_keeps_current() {
+        let mut q = QueueManager::new(false, RepeatMode::Off);
+        q.play_track(make_track("0"), true);
+        q.enqueue(make_track("1"));
+        q.enqueue(make_track("2"));
+        q.enqueue(make_track("3"));
+
+        // Remove index 1 ("1"); current (index 0, "0") is unaffected.
+        let removed = q.remove_index(1);
+        assert_eq!(removed.unwrap().video_id, "1");
+        assert_eq!(q.queue().len(), 3);
+        assert_eq!(q.current().unwrap().video_id, "0");
+        assert_eq!(q.queue()[0].video_id, "0");
+        assert_eq!(q.queue()[1].video_id, "2");
+        assert_eq!(q.queue()[2].video_id, "3");
+        assert_eq!(q.queue_index, 0);
+    }
+
+    #[test]
+    fn remove_index_before_current_decrements_index() {
+        let mut q = QueueManager::new(false, RepeatMode::Off);
+        q.play_track(make_track("0"), true);
+        q.enqueue(make_track("1"));
+        q.enqueue(make_track("2"));
+        // Move current to index 2 ("2").
+        q.play_index(2);
+        assert_eq!(q.current().unwrap().video_id, "2");
+
+        // Remove index 0 ("0"); current should shift from index 2 to index 1 (still "2").
+        q.remove_index(0);
+        assert_eq!(q.queue_index, 1);
+        assert_eq!(q.current().unwrap().video_id, "2");
+    }
+
+    #[test]
+    fn remove_index_out_of_bounds_returns_none() {
+        let mut q = QueueManager::new(false, RepeatMode::Off);
+        q.play_track(make_track("0"), true);
+        assert!(q.remove_index(5).is_none());
+        assert_eq!(q.queue().len(), 1);
+    }
+
+    #[test]
+    fn clear_upcoming_keeps_current_and_drops_rest() {
+        let mut q = QueueManager::new(false, RepeatMode::Off);
+        q.play_track(make_track("0"), true);
+        q.enqueue(make_track("1"));
+        q.enqueue(make_track("2"));
+        q.enqueue(make_track("3"));
+        q.play_index(1); // current = "1"
+
+        let cleared = q.clear_upcoming();
+        assert_eq!(cleared, 2);
+        assert_eq!(q.queue().len(), 2);
+        assert_eq!(q.current().unwrap().video_id, "1");
+        assert_eq!(q.queue_index, 1);
+        assert_eq!(q.queue()[0].video_id, "0");
+        assert_eq!(q.queue()[1].video_id, "1");
+        assert!(q.peek_next().is_none());
+    }
+
+    #[test]
+    fn clear_upcoming_noop_when_current_is_last() {
+        let mut q = QueueManager::new(false, RepeatMode::Off);
+        q.play_track(make_track("0"), true);
+        q.enqueue(make_track("1"));
+        q.play_index(1);
+        assert_eq!(q.clear_upcoming(), 0);
+        assert_eq!(q.queue().len(), 2);
+    }
+
+    #[test]
+    fn remove_index_under_shuffle_keeps_order_consistent() {
+        let mut q = QueueManager::new(true, RepeatMode::Off);
+        q.play_track(make_track("0"), true);
+        for i in 1..5 {
+            q.enqueue(make_track(&i.to_string()));
+        }
+        q.set_shuffle(true);
+
+        let before = q.queue().len();
+        // Remove whatever is at index 1; queue must shrink by one and current must remain valid.
+        q.remove_index(1);
+        assert_eq!(q.queue().len(), before - 1);
+        assert!(q.current().is_some());
+        // Advancing through the whole queue must visit each remaining track exactly once.
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(q.current().unwrap().video_id.clone());
+        while let Some(next) = q.advance_next(false) {
+            assert!(seen.insert(next.video_id.clone()), "duplicate in shuffled pass");
+        }
+        assert_eq!(seen.len(), before - 1);
     }
 }

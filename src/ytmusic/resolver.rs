@@ -28,6 +28,7 @@ pub struct ResolvedStream {
     /// Container extension hint for Symphonia (`"webm"` or `"m4a"`).
     pub format_hint: String,
     pub content_length: Option<u64>,
+    #[allow(dead_code)]
     pub bitrate: u64,
     pub resolved_at: Instant,
 }
@@ -73,16 +74,16 @@ impl StreamResolver {
         self.invalidate_prefetch(video_id);
 
         match resolve_via_ytdlp(video_id, quality).await {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => Ok(stream),
             Err(primary_err) => {
                 warn!("yt-dlp failed for {video_id} ({primary_err}); trying rusty_ytdl fallback");
                 match self.resolve_via_rusty_ytdl(video_id, quality).await {
-                    Ok(stream) => return Ok(stream),
+                    Ok(stream) => Ok(stream),
                     Err(fallback_err) => {
                         warn!("rusty_ytdl fallback also failed for {video_id}: {fallback_err}");
-                        return Err(anyhow::anyhow!(
+                        Err(anyhow::anyhow!(
                             "Failed to resolve stream for {video_id}: yt-dlp=({primary_err}); rusty_ytdl=({fallback_err})"
-                        ));
+                        ))
                     }
                 }
             }
@@ -201,7 +202,7 @@ impl StreamResolver {
     /// Clears any cached pre-fetched stream for `video_id`.
     pub fn invalidate_prefetch(&self, video_id: &str) {
         if let Ok(mut guard) = self.prefetched.lock() {
-            if guard.as_ref().map_or(false, |s| s.video_id == video_id) {
+            if guard.as_ref().is_some_and(|s| s.video_id == video_id) {
                 *guard = None;
             }
         }
@@ -211,7 +212,7 @@ impl StreamResolver {
         let mut guard = self.prefetched.lock().ok()?;
         let matches = guard
             .as_ref()
-            .map_or(false, |s| s.video_id == video_id && !s.is_expired());
+            .is_some_and(|s| s.video_id == video_id && !s.is_expired());
         if matches {
             guard.take()
         } else {
@@ -297,7 +298,7 @@ fn pick_by_quality<'a>(candidates: &[&'a VideoFormat], quality: AudioQuality) ->
                 .copied()
                 .filter(|f| {
                     let br = bitrate_of(f);
-                    br >= NORMAL_TARGET_BITRATE && br <= HIGH_PREFERRED_BITRATE
+                    (NORMAL_TARGET_BITRATE..=HIGH_PREFERRED_BITRATE).contains(&br)
                 })
                 .max_by_key(bitrate_of)
                 .or_else(|| candidates.iter().copied().max_by_key(bitrate_of))

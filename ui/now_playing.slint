@@ -1,4 +1,4 @@
-import { Theme } from "queue.slint";
+import { Theme } from "theme.slint";
 
 export component NowPlayingView inherits VerticalLayout {
     in property <string> title: "Nothing Playing";
@@ -16,15 +16,28 @@ export component NowPlayingView inherits VerticalLayout {
     in property <bool> is-muted: false;
     in property <bool> shuffle: false;
     in property <int> repeat-mode: 0; // 0=Off, 1=All, 2=One
+    in property <int> audio-quality: 1; // 0=Normal, 1=High
+    in property <string> output-device-name: "";
+    in property <float> wave-phase: 0.0;
+
+    // Up Next peek
+    in property <bool> has-up-next: false;
+    in property <string> up-next-title: "";
+    in property <string> up-next-artist: "";
+    in property <image> up-next-art;
+    in property <bool> has-up-next-art: false;
 
     callback toggle-play-pause();
     callback next-clicked();
     callback previous-clicked();
     callback seek-requested(float);
+    callback seek-relative(float);
     callback volume-changed(float);
+    callback volume-scroll(float);
     callback toggle-mute();
     callback toggle-shuffle();
     callback cycle-repeat();
+    callback open-queue();
 
     property <bool> is-seeking: false;
     property <float> seek-fraction: 0.0;
@@ -32,46 +45,67 @@ export component NowPlayingView inherits VerticalLayout {
         ? seek-fraction
         : (duration-secs > 0.0 ? clamp(position-secs / duration-secs, 0.0, 1.0) : 0.0);
 
-    padding: 8px;
-    spacing: 14px;
+    padding: 4px;
+    spacing: 10px;
     alignment: center;
 
-    // 128x128 Album Art
+    // 164x164 Rounded-Square Album Art + Frosted Quality Pill
     HorizontalLayout {
         alignment: center;
         Rectangle {
-            width: 128px;
-            height: 128px;
-            border-radius: 10px;
+            width: 164px;
+            height: 164px;
+            border-radius: 14px;
             background: Theme.bg-card;
             border-width: 1px;
             border-color: Theme.border;
             clip: true;
 
             if root.has-album-art: Image {
-                width: 128px;
-                height: 128px;
+                width: 100%;
+                height: 100%;
                 source: root.album-art;
                 image-fit: cover;
             }
 
             if !root.has-album-art: Text {
                 text: "♫";
-                color: Theme.text-secondary;
-                font-size: 42px;
+                color: Theme.text-muted;
+                font-size: 48px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
+            }
+
+            // Frosted quality pill overlaid bottom center
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: parent.height - self.height - 8px;
+                width: 132px;
+                height: 20px;
+                border-radius: 10px;
+                background: Theme.bg-pill;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                Text {
+                    text: root.audio-quality == 0 ? "Normal • 64 kbps" : "High Quality • 160 kbps";
+                    color: Theme.text-primary;
+                    font-size: 9.5px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
             }
         }
     }
 
     // Track Metadata
     VerticalLayout {
-        spacing: 4px;
+        spacing: 2px;
         Text {
             text: root.title;
             color: Theme.text-primary;
-            font-size: 16px;
+            font-size: 18px;
             font-weight: 700;
             horizontal-alignment: center;
             overflow: elide;
@@ -85,22 +119,46 @@ export component NowPlayingView inherits VerticalLayout {
         }
         if root.album != "": Text {
             text: root.album;
-            color: Theme.text-secondary;
-            font-size: 11px;
+            color: Theme.text-muted;
+            font-size: 11.5px;
             horizontal-alignment: center;
             overflow: elide;
         }
     }
 
-    // Debounced Seek Bar
+    // Subtle Waveform Strip + 3-Layer Debounced Seek Bar
     VerticalLayout {
-        spacing: 4px;
+        spacing: 3px;
+
+        // Subtle waveform strip
+        HorizontalLayout {
+            height: 14px;
+            spacing: 3px;
+            alignment: center;
+
+            for bar in [
+                { p: 0.0, b: 4.0 }, { p: 0.5, b: 7.0 }, { p: 1.0, b: 10.0 },
+                { p: 1.5, b: 6.0 }, { p: 2.0, b: 11.0 }, { p: 2.5, b: 8.0 },
+                { p: 3.0, b: 12.0 }, { p: 3.5, b: 7.0 }, { p: 4.0, b: 10.0 },
+                { p: 4.5, b: 5.0 }, { p: 5.0, b: 9.0 }, { p: 5.5, b: 6.0 },
+                { p: 6.0, b: 4.0 },
+            ]: Rectangle {
+                width: 3px;
+                height: root.playback-status == 2
+                    ? (3.0 + 9.0 * (0.5 + 0.5 * Math.sin((root.wave-phase + bar.p) * 1rad))) * 1px
+                    : (root.playback-status == 0 ? 3px : (bar.b * 0.45) * 1px);
+                y: (parent.height - self.height) / 2;
+                border-radius: 1.5px;
+                opacity: root.playback-status == 2 ? 0.85 : 0.35;
+                background: Theme.accent-gradient;
+            }
+        }
 
         seek-track := Rectangle {
-            height: 20px;
+            height: 18px;
             background: transparent;
 
-            // Track background
+            // Layer 1: Base track
             Rectangle {
                 y: (parent.height - self.height) / 2;
                 width: parent.width;
@@ -109,7 +167,7 @@ export component NowPlayingView inherits VerticalLayout {
                 background: Theme.track-bg;
             }
 
-            // Buffered fraction
+            // Layer 2: Buffered fraction
             Rectangle {
                 x: 0px;
                 y: (parent.height - self.height) / 2;
@@ -119,30 +177,31 @@ export component NowPlayingView inherits VerticalLayout {
                 background: Theme.track-buffered;
             }
 
-            // Active progress
+            // Layer 3: Cyan-to-purple gradient fill
             Rectangle {
                 x: 0px;
                 y: (parent.height - self.height) / 2;
                 width: parent.width * root.display-fraction;
                 height: 4px;
                 border-radius: 2px;
-                background: Theme.accent;
+                background: Theme.accent-gradient;
             }
 
-            // Thumb
+            // Glowing circular thumb
             Rectangle {
                 x: clamp(parent.width * root.display-fraction - self.width / 2, 0px, parent.width - self.width);
                 y: (parent.height - self.height) / 2;
                 width: (seek-ta.has-hover || root.is-seeking) ? 14px : 10px;
                 height: self.width;
                 border-radius: self.width / 2;
-                background: Theme.accent;
+                background: Theme.accent-cyan;
                 border-width: 2px;
-                border-color: Theme.bg-card;
+                border-color: Theme.accent-text;
             }
 
             seek-ta := TouchArea {
                 enabled: root.duration-secs > 0.0;
+                mouse-cursor: pointer;
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
                         root.is-seeking = true;
@@ -171,14 +230,14 @@ export component NowPlayingView inherits VerticalLayout {
             }
             Text {
                 text: root.playback-status == 1 ? "Buffering..." : "";
-                color: Theme.accent;
+                color: Theme.accent-cyan;
                 font-size: 11px;
                 horizontal-alignment: center;
                 horizontal-stretch: 1;
             }
             Text {
-                text: root.duration-text;
-                color: Theme.text-secondary;
+                text: root.position-text + " / " + root.duration-text;
+                color: Theme.text-muted;
                 font-size: 11px;
                 horizontal-alignment: right;
                 horizontal-stretch: 1;
@@ -186,27 +245,28 @@ export component NowPlayingView inherits VerticalLayout {
         }
     }
 
-    // Transport Controls + Shuffle / Repeat
+    // 7-Control Transport Row: Shuffle, Prev, -10s, Play/Pause, +10s, Next, Repeat
     HorizontalLayout {
         alignment: center;
-        spacing: 14px;
+        spacing: 8px;
 
         // Shuffle
         Rectangle {
-            width: 34px;
-            height: 34px;
+            width: 30px;
+            height: 30px;
             y: (parent.height - self.height) / 2;
             border-radius: 6px;
             background: shuf-ta.has-hover ? Theme.bg-card-hover : transparent;
 
             shuf-ta := TouchArea {
+                mouse-cursor: pointer;
                 clicked => { root.toggle-shuffle(); }
             }
 
             Text {
                 text: "⇄";
-                color: root.shuffle ? Theme.accent : Theme.text-secondary;
-                font-size: 15px;
+                color: root.shuffle ? Theme.accent-cyan : Theme.text-muted;
+                font-size: 14px;
                 font-weight: root.shuffle ? 700 : 400;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -215,35 +275,60 @@ export component NowPlayingView inherits VerticalLayout {
 
         // Previous
         Rectangle {
-            width: 40px;
-            height: 40px;
+            width: 36px;
+            height: 36px;
             y: (parent.height - self.height) / 2;
-            border-radius: 20px;
+            border-radius: 18px;
             background: prev-ta.has-hover ? Theme.bg-card-hover : Theme.bg-card;
             border-width: 1px;
             border-color: Theme.border;
 
             prev-ta := TouchArea {
+                mouse-cursor: pointer;
                 clicked => { root.previous-clicked(); }
             }
 
             Text {
                 text: "⏮";
                 color: Theme.text-primary;
-                font-size: 15px;
+                font-size: 14px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
         }
 
-        // Play / Pause
+        // -10s
+        Rectangle {
+            width: 34px;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 6px;
+            background: rw-ta.has-hover ? Theme.bg-card-hover : transparent;
+
+            rw-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.seek-relative(-10.0); }
+            }
+
+            Text {
+                text: "-10s";
+                color: Theme.text-secondary;
+                font-size: 10.5px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // 50px Circular Gradient Play/Pause
         Rectangle {
             width: 50px;
             height: 50px;
             border-radius: 25px;
-            background: Theme.accent;
+            background: Theme.accent-gradient-diag;
 
             play-ta := TouchArea {
+                mouse-cursor: pointer;
                 clicked => { root.toggle-play-pause(); }
             }
 
@@ -257,71 +342,46 @@ export component NowPlayingView inherits VerticalLayout {
             }
         }
 
+        // +10s
+        Rectangle {
+            width: 34px;
+            height: 28px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 6px;
+            background: ff-ta.has-hover ? Theme.bg-card-hover : transparent;
+
+            ff-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.seek-relative(10.0); }
+            }
+
+            Text {
+                text: "+10s";
+                color: Theme.text-secondary;
+                font-size: 10.5px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
         // Next
         Rectangle {
-            width: 40px;
-            height: 40px;
+            width: 36px;
+            height: 36px;
             y: (parent.height - self.height) / 2;
-            border-radius: 20px;
+            border-radius: 18px;
             background: next-ta.has-hover ? Theme.bg-card-hover : Theme.bg-card;
             border-width: 1px;
             border-color: Theme.border;
 
             next-ta := TouchArea {
+                mouse-cursor: pointer;
                 clicked => { root.next-clicked(); }
             }
 
             Text {
                 text: "⏭";
-                color: Theme.text-primary;
-                font-size: 15px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-
-        // Repeat
-        Rectangle {
-            width: 34px;
-            height: 34px;
-            y: (parent.height - self.height) / 2;
-            border-radius: 6px;
-            background: rep-ta.has-hover ? Theme.bg-card-hover : transparent;
-
-            rep-ta := TouchArea {
-                clicked => { root.cycle-repeat(); }
-            }
-
-            Text {
-                text: root.repeat-mode == 2 ? "↻1" : "↻";
-                color: root.repeat-mode > 0 ? Theme.accent : Theme.text-secondary;
-                font-size: 15px;
-                font-weight: root.repeat-mode > 0 ? 700 : 400;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-    }
-
-    // Volume Slider + Mute
-    HorizontalLayout {
-        spacing: 10px;
-        padding-left: 12px;
-        padding-right: 12px;
-        height: 28px;
-
-        Rectangle {
-            width: 28px;
-            height: 28px;
-            border-radius: 6px;
-            background: mute-ta.has-hover ? Theme.bg-card-hover : transparent;
-
-            mute-ta := TouchArea {
-                clicked => { root.toggle-mute(); }
-            }
-
-            Text {
-                text: root.is-muted || root.volume <= 0.01 ? "🔇" : (root.volume < 0.5 ? "🔉" : "🔊");
                 color: Theme.text-primary;
                 font-size: 14px;
                 horizontal-alignment: center;
@@ -329,6 +389,58 @@ export component NowPlayingView inherits VerticalLayout {
             }
         }
 
+        // Repeat
+        Rectangle {
+            width: 30px;
+            height: 30px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 6px;
+            background: rep-ta.has-hover ? Theme.bg-card-hover : transparent;
+
+            rep-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.cycle-repeat(); }
+            }
+
+            Text {
+                text: root.repeat-mode == 2 ? "↻1" : "↻";
+                color: root.repeat-mode > 0 ? Theme.accent-purple : Theme.text-muted;
+                font-size: 14px;
+                font-weight: root.repeat-mode > 0 ? 700 : 400;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // Volume & Output Row
+    HorizontalLayout {
+        spacing: 8px;
+        height: 28px;
+
+        // Mute button (3-tier icon)
+        Rectangle {
+            width: 26px;
+            height: 26px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 6px;
+            background: mute-ta.has-hover ? Theme.bg-card-hover : transparent;
+
+            mute-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.toggle-mute(); }
+            }
+
+            Text {
+                text: root.is-muted || root.volume <= 0.01 ? "🔇" : (root.volume < 0.5 ? "🔉" : "🔊");
+                color: Theme.text-primary;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        // Gradient volume slider with mouse-wheel support
         vol-track := Rectangle {
             horizontal-stretch: 1;
             height: 28px;
@@ -348,21 +460,22 @@ export component NowPlayingView inherits VerticalLayout {
                 width: parent.width * (root.is-muted ? 0.0 : clamp(root.volume, 0.0, 1.0));
                 height: 4px;
                 border-radius: 2px;
-                background: Theme.accent;
+                background: Theme.accent-gradient;
             }
 
             Rectangle {
                 x: clamp(parent.width * (root.is-muted ? 0.0 : clamp(root.volume, 0.0, 1.0)) - self.width / 2, 0px, parent.width - self.width);
                 y: (parent.height - self.height) / 2;
-                width: 12px;
-                height: 12px;
-                border-radius: 6px;
-                background: Theme.accent;
-                border-width: 2px;
-                border-color: Theme.bg-card;
+                width: 11px;
+                height: 11px;
+                border-radius: 5.5px;
+                background: Theme.accent-cyan;
+                border-width: 1.5px;
+                border-color: Theme.accent-text;
             }
 
             vol-ta := TouchArea {
+                mouse-cursor: pointer;
                 pointer-event(event) => {
                     if (event.kind == PointerEventKind.down) {
                         root.volume-changed(clamp(self.mouse-x / vol-track.width, 0.0, 1.0));
@@ -373,16 +486,97 @@ export component NowPlayingView inherits VerticalLayout {
                         root.volume-changed(clamp(self.mouse-x / vol-track.width, 0.0, 1.0));
                     }
                 }
+                scroll-event(event) => {
+                    root.volume-scroll(event.delta-y / 1px);
+                    return EventResult.accept;
+                }
             }
         }
 
-        Text {
-            width: 34px;
-            text: Math.round((root.is-muted ? 0.0 : root.volume) * 100) + "%";
-            color: Theme.text-secondary;
-            font-size: 11px;
-            horizontal-alignment: right;
-            vertical-alignment: center;
+        // Frosted WASAPI device pill
+        Rectangle {
+            max-width: 145px;
+            height: 22px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 11px;
+            background: Theme.bg-card;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: root.output-device-name != ""
+                        ? root.output-device-name + " • WASAPI"
+                        : "WASAPI Output";
+                    color: Theme.text-secondary;
+                    font-size: 10px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // Up Next Peek Card
+    if root.has-up-next: Rectangle {
+        height: 44px;
+        border-radius: 8px;
+        background: next-card-ta.has-hover ? Theme.bg-card-hover : Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border-subtle;
+
+        next-card-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.open-queue(); }
+        }
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 10px;
+            spacing: 8px;
+
+            Rectangle {
+                width: 32px;
+                height: 32px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 6px;
+                background: Theme.bg-input;
+                clip: true;
+
+                if root.has-up-next-art: Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.up-next-art;
+                    image-fit: cover;
+                }
+                if !root.has-up-next-art: Text {
+                    text: "♫";
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Text {
+                horizontal-stretch: 1;
+                text: "Up Next: " + root.up-next-title + " • " + root.up-next-artist;
+                color: Theme.text-secondary;
+                font-size: 11.5px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            Text {
+                text: ">";
+                color: Theme.text-muted;
+                font-size: 12px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
         }
     }
 }

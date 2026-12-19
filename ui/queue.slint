@@ -1,4 +1,5 @@
 import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
 
 export struct TrackItem {
     video-id: string,
@@ -7,41 +8,66 @@ export struct TrackItem {
     album: string,
     duration-text: string,
     duration-secs: float,
+    thumbnail: image,
+    has-thumbnail: bool,
 }
 
-export global Theme {
-    in-out property <bool> is-dark: true;
-
-    out property <color> bg-surface: is-dark ? #202020cc : #f3f3f3d8;
-    out property <color> bg-card: is-dark ? #2c2c2cb0 : #ffffffb8;
-    out property <color> bg-card-hover: is-dark ? #383838cc : #ffffffe6;
-    out property <color> bg-input: is-dark ? #181818cc : #ffffffd0;
-    out property <color> border: is-dark ? #ffffff18 : #00000014;
-    out property <color> text-primary: is-dark ? #ffffff : #1a1a1a;
-    out property <color> text-secondary: is-dark ? #a8a8a8 : #5c5c5c;
-    out property <color> accent: is-dark ? #60cdff : #0067c0;
-    out property <color> accent-text: is-dark ? #000000 : #ffffff;
-    out property <color> track-bg: is-dark ? #ffffff26 : #0000001f;
-    out property <color> track-buffered: is-dark ? #ffffff45 : #00000038;
-    out property <color> danger: #e81123;
+export struct PlaylistItem {
+    playlist-id: string,
+    title: string,
+    author: string,
+    track-count-text: string,
+    thumbnail: image,
+    has-thumbnail: bool,
 }
 
 export component QueueView inherits VerticalLayout {
     in property <[TrackItem]> queue: [];
     in property <int> queue-index: 0;
     callback play-queue-index(int);
+    callback remove-queue-index(int);
+    callback clear-upcoming-queue();
 
     spacing: 8px;
     padding: 4px;
 
     HorizontalLayout {
-        height: 24px;
+        height: 28px;
+        spacing: 8px;
+
         Text {
-            text: "Up Next (" + root.queue.length + ")";
+            text: "Up Next (" + root.queue.length + " Tracks)";
             color: Theme.text-primary;
             font-size: 13px;
             font-weight: 600;
             vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        if root.queue.length > 1: Rectangle {
+            width: 58px;
+            height: 24px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 6px;
+            background: clr-ta.has-hover ? Theme.danger-bg : Theme.bg-card;
+            border-width: 1px;
+            border-color: clr-ta.has-hover ? Theme.danger : Theme.border;
+
+            clr-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.clear-upcoming-queue();
+                }
+            }
+
+            Text {
+                text: "Clear";
+                color: clr-ta.has-hover ? Theme.danger : Theme.text-secondary;
+                font-size: 11px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
         }
     }
 
@@ -49,7 +75,7 @@ export component QueueView inherits VerticalLayout {
         vertical-stretch: 1;
         Text {
             text: "Queue is empty.\nSearch for a track to start playing.";
-            color: Theme.text-secondary;
+            color: Theme.text-muted;
             font-size: 13px;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -59,13 +85,16 @@ export component QueueView inherits VerticalLayout {
     if root.queue.length > 0: ListView {
         vertical-stretch: 1;
         for item[idx] in root.queue: Rectangle {
-            height: 52px;
-            border-radius: 6px;
-            background: idx == root.queue-index ? Theme.bg-card-hover : (row-ta.has-hover ? Theme.bg-card : transparent);
+            height: 54px;
+            border-radius: 8px;
+            background: idx == root.queue-index
+                ? Theme.bg-card-hover
+                : (row-ta.has-hover ? Theme.bg-card : transparent);
             border-width: idx == root.queue-index ? 1px : 0px;
-            border-color: Theme.accent;
+            border-color: idx == root.queue-index ? Theme.accent-cyan : Theme.border-subtle;
 
             row-ta := TouchArea {
+                mouse-cursor: pointer;
                 clicked => {
                     root.play-queue-index(idx);
                 }
@@ -73,17 +102,17 @@ export component QueueView inherits VerticalLayout {
 
             HorizontalLayout {
                 padding-left: 10px;
-                padding-right: 10px;
+                padding-right: 8px;
                 spacing: 10px;
 
                 // Active track indicator
                 Rectangle {
-                    width: 18px;
+                    width: 20px;
                     Text {
                         text: idx == root.queue-index ? "▶" : ("" + (idx + 1));
-                        color: idx == root.queue-index ? Theme.accent : Theme.text-secondary;
+                        color: idx == root.queue-index ? Theme.accent-cyan : Theme.text-muted;
                         font-size: 12px;
-                        font-weight: idx == root.queue-index ? 700 : 400;
+                        font-weight: idx == root.queue-index ? 700 : 500;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -96,7 +125,7 @@ export component QueueView inherits VerticalLayout {
 
                     Text {
                         text: item.title;
-                        color: idx == root.queue-index ? Theme.accent : Theme.text-primary;
+                        color: idx == root.queue-index ? Theme.accent-cyan : Theme.text-primary;
                         font-size: 13px;
                         font-weight: idx == root.queue-index ? 600 : 500;
                         overflow: elide;
@@ -112,9 +141,34 @@ export component QueueView inherits VerticalLayout {
 
                 Text {
                     text: item.duration-text;
-                    color: Theme.text-secondary;
+                    color: Theme.text-muted;
                     font-size: 11px;
                     vertical-alignment: center;
+                }
+
+                // Hover remove button (cannot remove currently playing track or allow any except active)
+                if idx != root.queue-index: Rectangle {
+                    width: 24px;
+                    height: 24px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    opacity: (row-ta.has-hover || rm-ta.has-hover) ? 1.0 : 0.0;
+                    background: rm-ta.has-hover ? Theme.danger-bg : transparent;
+
+                    rm-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.remove-queue-index(idx);
+                        }
+                    }
+
+                    Text {
+                        text: "✕";
+                        color: rm-ta.has-hover ? Theme.danger : Theme.text-secondary;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }

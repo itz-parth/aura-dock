@@ -18,7 +18,7 @@ use symphonia::core::units::{Time, TimeBase};
 
 use crate::audio::output::{AudioOutput, OutputControls};
 use crate::state::{AudioCommand, AudioEvent};
-use crate::ytmusic::stream::HttpRangeMediaSource;
+use crate::ytmusic::stream::{HttpRangeMediaSource, StreamStats};
 
 /// Target lock-free PCM ring buffer capacity in milliseconds.
 const RINGBUF_DURATION_MS: usize = 200;
@@ -52,6 +52,8 @@ struct ActiveTrack {
     sample_buf: Option<SampleBuffer<f32>>,
     resampler: Option<TrackResampler>,
     last_position_emit: Instant,
+    /// Cloneable handle for reading the buffered fraction of the active stream.
+    stats: StreamStats,
 }
 
 struct TrackResampler {
@@ -114,13 +116,7 @@ impl TrackResampler {
                 .process(&self.planar_in, None)
                 .context("Rubato resampling failed")?;
 
-            let out_frames = resampled.first().map_or(0, Vec::len);
-            out.reserve(out_frames * self.channels);
-            for frame_idx in 0..out_frames {
-                for ch in 0..self.channels {
-                    out.push(resampled[ch][frame_idx]);
-                }
-            }
+            interleave_planar(&resampled, self.channels, out);
         }
 
         Ok(())
@@ -152,14 +148,18 @@ impl TrackResampler {
             .inner
             .process_partial(Some(&self.planar_in), None)
             .context("Rubato partial flush failed")?;
-        let out_frames = resampled.first().map_or(0, Vec::len);
-        out.reserve(out_frames * self.channels);
-        for frame_idx in 0..out_frames {
-            for ch in 0..self.channels {
-                out.push(resampled[ch][frame_idx]);
-            }
-        }
+        interleave_planar(&resampled, self.channels, out);
         Ok(())
+    }
+}
+
+fn interleave_planar(resampled: &[Vec<f32>], channels: usize, out: &mut Vec<f32>) {
+    let out_frames = resampled.first().map_or(0, Vec::len);
+    out.reserve(out_frames * channels);
+    for frame_idx in 0..out_frames {
+        for channel in resampled.iter().take(channels) {
+            out.push(channel[frame_idx]);
+        }
     }
 }
 
@@ -311,6 +311,13 @@ impl DecoderThread {
         let out = AudioOutput::open_default(cons, self.controls.clone(), self.event_tx.clone())?;
         let rate = out.sample_rate;
         let channels = out.channels;
+        let device_name = out.device_name.clone();
+
+        // Report the active output device + negotiated sample rate to the controller.
+        let _ = self.event_tx.try_send(AudioEvent::OutputInfo {
+            device_name: device_name.clone(),
+            sample_rate_hz: rate,
+        });
 
         self.output = Some(out);
         self.producer = Some(prod);
@@ -351,6 +358,7 @@ impl DecoderThread {
             }
         };
 
+        let stats = source.stats();
         let mss = MediaSourceStream::new(Box::new(source), Default::default());
         let mut hint = Hint::new();
         if !format_hint.is_empty() {
@@ -434,10 +442,14 @@ impl DecoderThread {
             sample_buf: None,
             resampler,
             last_position_emit: Instant::now() - POSITION_EMIT_INTERVAL,
+            stats: stats.clone(),
         });
 
         let _ = self.event_tx.try_send(AudioEvent::Buffering(false));
-        let _ = self.event_tx.try_send(AudioEvent::PositionUpdate(Duration::ZERO));
+        let _ = self.event_tx.try_send(AudioEvent::PositionUpdate {
+            position: Duration::ZERO,
+            buffered_fraction: stats.buffered_fraction(),
+        });
     }
 
     fn seek_active(&mut self, target: Duration) {
@@ -466,7 +478,10 @@ impl DecoderThread {
                         Duration::from_secs(t.seconds) + Duration::from_secs_f64(t.frac)
                     })
                     .unwrap_or(target);
-                let _ = self.event_tx.try_send(AudioEvent::PositionUpdate(pos));
+                let _ = self.event_tx.try_send(AudioEvent::PositionUpdate {
+                    position: pos,
+                    buffered_fraction: active.stats.buffered_fraction(),
+                });
             }
             Err(err) => {
                 tracing::warn!("Seek failed: {err}");
@@ -526,7 +541,10 @@ impl DecoderThread {
             if active.last_position_emit.elapsed() >= POSITION_EMIT_INTERVAL {
                 let t = tb.calc_time(packet.ts());
                 let pos = Duration::from_secs(t.seconds) + Duration::from_secs_f64(t.frac);
-                let _ = self.event_tx.try_send(AudioEvent::PositionUpdate(pos));
+                let _ = self.event_tx.try_send(AudioEvent::PositionUpdate {
+                    position: pos,
+                    buffered_fraction: active.stats.buffered_fraction(),
+                });
                 active.last_position_emit = Instant::now();
             }
         }
@@ -675,8 +693,8 @@ fn adapt_channels(input: &[f32], src_ch: usize, dst_ch: usize, out: &mut Vec<f32
             }
         }
         (2, 1) => {
-            for frame in input.chunks_exact(2) {
-                out.push((frame[0] + frame[1]) * 0.5);
+            for &[l, r] in input.as_chunks::<2>().0 {
+                out.push((l + r) * 0.5);
             }
         }
         _ => {

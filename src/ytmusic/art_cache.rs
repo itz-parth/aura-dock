@@ -79,6 +79,7 @@ impl ArtCache {
     }
 
     /// Inserts a pre-decoded `AlbumArtRgba` into the LRU cache.
+    #[allow(dead_code)]
     pub fn insert(&self, url: impl Into<String>, art: AlbumArtRgba) {
         if let Ok(mut guard) = self.cache.lock() {
             guard.put(url.into(), art);
@@ -86,16 +87,19 @@ impl ArtCache {
     }
 
     /// Returns the number of items currently in the cache.
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.cache.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     /// Returns `true` if the cache is empty.
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Clears all cached thumbnails.
+    #[allow(dead_code)]
     pub fn clear(&self) {
         if let Ok(mut guard) = self.cache.lock() {
             guard.clear();

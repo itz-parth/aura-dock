@@ -1,48 +1,151 @@
-import { ListView, LineEdit } from "std-widgets.slint";
-import { TrackItem, Theme } from "queue.slint";
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { TrackItem, PlaylistItem } from "queue.slint";
 
 export component SearchView inherits VerticalLayout {
     in property <[TrackItem]> results: [];
+    in property <[PlaylistItem]> playlist-results: [];
+    in property <int> search-mode: 0; // 0 = Songs, 1 = Playlists
     in property <bool> is-searching: false;
     in-out property <string> query-text: "";
 
-    callback search-submitted(string);
+    callback search-submitted(string, int);
+    callback set-search-mode(int);
     callback play-track(int);
     callback enqueue-track(int);
+    callback open-playlist(string);
 
-    spacing: 10px;
+    spacing: 8px;
     padding: 4px;
 
-    HorizontalLayout {
-        spacing: 8px;
+    // Rounded search box with magnifying glass & clear button
+    Rectangle {
         height: 36px;
+        border-radius: 10px;
+        background: Theme.bg-input;
+        border-width: 1px;
+        border-color: search-input.has-focus ? Theme.accent-cyan : Theme.border;
 
-        search-input := LineEdit {
-            horizontal-stretch: 1;
-            placeholder-text: "Search songs, artists, albums...";
-            text <=> root.query-text;
-            accepted(text) => {
-                root.search-submitted(text);
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 6px;
+            spacing: 6px;
+
+            Text {
+                text: "🔍";
+                color: Theme.text-muted;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                clip: true;
+
+                search-input := TextInput {
+                    x: 0px;
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width;
+                    text <=> root.query-text;
+                    color: Theme.text-primary;
+                    font-size: 12.5px;
+                    single-line: true;
+                    accepted => {
+                        root.search-submitted(root.query-text, root.search-mode);
+                    }
+                }
+
+                if root.query-text == "": Text {
+                    x: 0px;
+                    y: (parent.height - self.height) / 2;
+                    text: root.search-mode == 1 ? "Search playlists..." : "Search songs, artists, albums...";
+                    color: Theme.text-muted;
+                    font-size: 12.5px;
+                }
+            }
+
+            if root.query-text != "": Rectangle {
+                width: 22px;
+                height: 22px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 11px;
+                background: clr-ta.has-hover ? Theme.bg-card-hover : transparent;
+
+                clr-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.query-text = "";
+                    }
+                }
+
+                Text {
+                    text: "✕";
+                    color: Theme.text-secondary;
+                    font-size: 10px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                width: 56px;
+                height: 26px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 7px;
+                background: go-ta.has-hover ? Theme.accent-gradient : Theme.bg-card;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                go-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.search-submitted(root.query-text, root.search-mode);
+                    }
+                }
+
+                Text {
+                    text: root.is-searching ? "..." : "Go";
+                    color: go-ta.has-hover ? Theme.accent-text : Theme.text-primary;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
             }
         }
+    }
 
-        Rectangle {
-            width: 68px;
-            border-radius: 6px;
-            background: search-btn.has-hover ? Theme.accent : Theme.bg-card;
+    // Songs / Playlists filter chips
+    HorizontalLayout {
+        height: 26px;
+        spacing: 6px;
+        alignment: start;
+
+        for chip in [
+            { id: 0, label: "Songs" },
+            { id: 1, label: "Playlists" },
+        ]: Rectangle {
+            width: 80px;
+            height: 24px;
+            border-radius: 12px;
+            background: root.search-mode == chip.id ? Theme.accent-gradient : Theme.bg-card;
             border-width: 1px;
-            border-color: Theme.border;
+            border-color: root.search-mode == chip.id ? transparent : Theme.border;
 
-            search-btn := TouchArea {
+            TouchArea {
+                mouse-cursor: pointer;
                 clicked => {
-                    root.search-submitted(root.query-text);
+                    root.set-search-mode(chip.id);
+                    if root.query-text != "" {
+                        root.search-submitted(root.query-text, chip.id);
+                    }
                 }
             }
 
             Text {
-                text: root.is-searching ? "..." : "Search";
-                color: search-btn.has-hover ? Theme.accent-text : Theme.text-primary;
-                font-size: 12px;
+                text: chip.label;
+                color: root.search-mode == chip.id ? Theme.accent-text : Theme.text-secondary;
+                font-size: 11px;
                 font-weight: 600;
                 horizontal-alignment: center;
                 vertical-alignment: center;
@@ -57,36 +160,77 @@ export component SearchView inherits VerticalLayout {
         horizontal-alignment: center;
     }
 
-    if !root.is-searching && root.results.length == 0: Rectangle {
+    // Empty state
+    if !root.is-searching && ((root.search-mode == 0 && root.results.length == 0) || (root.search-mode == 1 && root.playlist-results.length == 0)): Rectangle {
         vertical-stretch: 1;
         Text {
-            text: "Type a query and press Enter to search\n(up to 25 results).";
-            color: Theme.text-secondary;
+            text: root.search-mode == 1
+                ? "Type a query and press Enter to find playlists."
+                : "Type a query and press Enter to search\n(up to 25 results).";
+            color: Theme.text-muted;
             font-size: 12px;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
     }
 
-    if root.results.length > 0: ListView {
+    // Songs results
+    if root.search-mode == 0 && root.results.length > 0: ListView {
         vertical-stretch: 1;
         for item[idx] in root.results: Rectangle {
-            height: 54px;
-            border-radius: 6px;
+            height: 56px;
+            border-radius: 8px;
             background: row-ta.has-hover ? Theme.bg-card-hover : Theme.bg-card;
             border-width: 1px;
-            border-color: Theme.border;
+            border-color: Theme.border-subtle;
 
             row-ta := TouchArea {
+                mouse-cursor: pointer;
                 clicked => {
                     root.play-track(idx);
                 }
             }
 
             HorizontalLayout {
-                padding-left: 10px;
+                padding-left: 8px;
                 padding-right: 8px;
                 spacing: 8px;
+
+                // Row number
+                Text {
+                    width: 18px;
+                    text: "" + (idx + 1);
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                // 40x40 rounded thumbnail
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: Theme.bg-input;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    clip: true;
+
+                    if item.has-thumbnail: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: item.thumbnail;
+                        image-fit: cover;
+                    }
+                    if !item.has-thumbnail: Text {
+                        text: "♫";
+                        color: Theme.text-muted;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
 
                 VerticalLayout {
                     horizontal-stretch: 1;
@@ -96,8 +240,8 @@ export component SearchView inherits VerticalLayout {
                     Text {
                         text: item.title;
                         color: Theme.text-primary;
-                        font-size: 13px;
-                        font-weight: 500;
+                        font-size: 12.5px;
+                        font-weight: 600;
                         overflow: elide;
                     }
 
@@ -111,13 +255,14 @@ export component SearchView inherits VerticalLayout {
 
                 // Play button
                 Rectangle {
-                    width: 28px;
-                    height: 28px;
+                    width: 26px;
+                    height: 26px;
                     y: (parent.height - self.height) / 2;
-                    border-radius: 4px;
-                    background: play-ta.has-hover ? Theme.accent : transparent;
+                    border-radius: 6px;
+                    background: play-ta.has-hover ? Theme.accent-gradient : transparent;
 
                     play-ta := TouchArea {
+                        mouse-cursor: pointer;
                         clicked => {
                             root.play-track(idx);
                         }
@@ -126,7 +271,7 @@ export component SearchView inherits VerticalLayout {
                     Text {
                         text: "▶";
                         color: play-ta.has-hover ? Theme.accent-text : Theme.text-primary;
-                        font-size: 12px;
+                        font-size: 11px;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -134,13 +279,14 @@ export component SearchView inherits VerticalLayout {
 
                 // Enqueue button
                 Rectangle {
-                    width: 28px;
-                    height: 28px;
+                    width: 26px;
+                    height: 26px;
                     y: (parent.height - self.height) / 2;
-                    border-radius: 4px;
-                    background: enq-ta.has-hover ? Theme.accent : transparent;
+                    border-radius: 6px;
+                    background: enq-ta.has-hover ? Theme.accent-gradient : transparent;
 
                     enq-ta := TouchArea {
+                        mouse-cursor: pointer;
                         clicked => {
                             root.enqueue-track(idx);
                         }
@@ -150,6 +296,112 @@ export component SearchView inherits VerticalLayout {
                         text: "+";
                         color: enq-ta.has-hover ? Theme.accent-text : Theme.text-primary;
                         font-size: 15px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    // Playlist results
+    if root.search-mode == 1 && root.playlist-results.length > 0: ListView {
+        vertical-stretch: 1;
+        for pl[idx] in root.playlist-results: Rectangle {
+            height: 56px;
+            border-radius: 8px;
+            background: pl-ta.has-hover ? Theme.bg-card-hover : Theme.bg-card;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+
+            pl-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.open-playlist(pl.playlist-id);
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 8px;
+
+                Text {
+                    width: 18px;
+                    text: "" + (idx + 1);
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: 40px;
+                    height: 40px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: Theme.bg-input;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    clip: true;
+
+                    if pl.has-thumbnail: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: pl.thumbnail;
+                        image-fit: cover;
+                    }
+                    if !pl.has-thumbnail: Text {
+                        text: "▤";
+                        color: Theme.text-muted;
+                        font-size: 14px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 2px;
+
+                    Text {
+                        text: pl.title;
+                        color: Theme.text-primary;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: pl.author + (pl.track-count-text != "" ? " · " + pl.track-count-text : "");
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+
+                Rectangle {
+                    width: 50px;
+                    height: 26px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: open-ta.has-hover ? Theme.accent-gradient : Theme.bg-input;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    open-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.open-playlist(pl.playlist-id);
+                        }
+                    }
+
+                    Text {
+                        text: "Play";
+                        color: open-ta.has-hover ? Theme.accent-text : Theme.text-primary;
+                        font-size: 11px;
                         font-weight: 600;
                         horizontal-alignment: center;
                         vertical-alignment: center;
