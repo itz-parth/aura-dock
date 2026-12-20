@@ -112,7 +112,7 @@ cargo run
 # Build optimized standalone release executable
 # (opt-level = "z", full LTO, codegen-units = 1, strip, panic = "abort")
 cargo build --release
-.\target\release\rust-ytm-widget.exe
+.\target\release\aura-dock.exe
 ```
 
 ---
@@ -121,10 +121,10 @@ cargo build --release
 
 | Item | Location |
 | :--- | :--- |
-| Config file | `%APPDATA%\ytm-widget\config.toml` |
-| Encrypted cookies (DPAPI) | `%APPDATA%\ytm-widget\auth.bin` |
-| Rolling logs (max 2 × 1 MB) | `%LOCALAPPDATA%\ytm-widget\logs\app.*.log` |
-| Startup registry entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YtmWidget` |
+| Config file | `%APPDATA%\aura-dock\config.toml` |
+| Encrypted cookies (DPAPI) | `%APPDATA%\aura-dock\auth.bin` |
+| Rolling logs (max 2 × 1 MB) | `%LOCALAPPDATA%\aura-dock\logs\app.*.log` |
+| Startup registry entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraDock` |
 
 ---
 
@@ -159,7 +159,7 @@ cargo build --release
 
 - **Taskbar pill not visible:** Verify **Show Taskbar Pill** is enabled in Settings (or the system tray menu). If Windows taskbar auto-hide is enabled or you use multiple monitors, the pill docks to the primary `Shell_TrayWnd`.
 - **`Failed to resolve stream` error:** Verify `yt-dlp` is installed (`yt-dlp --version`). Aura-Dock automatically checks `PATH`, `%LOCALAPPDATA%\Microsoft\WinGet\Links`, and `%LOCALAPPDATA%\Microsoft\WinGet\Packages\`. For region/bot-gated tracks or private playlists, import YouTube Music browser cookies in **Settings**.
-- **Debugging startup or playback issues:** Check the latest log file in `%LOCALAPPDATA%\ytm-widget\logs\`.
+- **Debugging startup or playback issues:** Check the latest log file in `%LOCALAPPDATA%\aura-dock\logs\`.
 
 ---
 
@@ -173,7 +173,7 @@ Aura-Dock is a Windows-only Rust application. Contributions are welcome — plea
 2. Install the prerequisites (Rust, VS Build Tools with VCTools, yt-dlp).
 3. Run `cargo check` and `cargo clippy --all-targets -- -D warnings` to type-check and lint.
 4. Run `cargo test` to execute the unit tests.
-5. Build with `cargo build --release` and run `.\target\release\rust-ytm-widget.exe` to verify.
+5. Build with `cargo build --release` and run `.\target\release\aura-dock.exe` to verify.
 6. Commit your changes and open a pull request against `main`.
 
 Please match the existing code style (Rust 2021 edition, clippy-clean with `-D warnings`) and keep Windows-specific code behind `#[cfg(windows)]` where applicable.

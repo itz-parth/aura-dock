@@ -7,14 +7,14 @@ use tracing::{debug, warn};
 
 use crate::state::AppConfig;
 
-const APP_FOLDER: &str = "ytm-widget";
+const APP_FOLDER: &str = "aura-dock";
 const CONFIG_FILE: &str = "config.toml";
 const AUTH_FILE: &str = "auth.bin";
 
 #[cfg(windows)]
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
-const RUN_VALUE_NAME: &str = "YtmWidget";
+const RUN_VALUE_NAME: &str = "AuraDock";
 
 pub fn config_dir() -> Result<PathBuf> {
     let base = BaseDirs::new().context("Failed to resolve Windows user directories")?;
@@ -206,13 +206,13 @@ pub fn set_launch_on_startup(enabled: bool) -> Result<()> {
         let quoted = format!("\"{}\"", exe_path.display());
         run_key
             .set_value(RUN_VALUE_NAME, &quoted)
-            .context("Failed to set YtmWidget startup registry value")?;
+            .context("Failed to set AuraDock startup registry value")?;
     } else {
         match run_key.delete_value(RUN_VALUE_NAME) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
-                return Err(err).context("Failed to delete YtmWidget startup registry value")
+                return Err(err).context("Failed to delete AuraDock startup registry value")
             }
         }
     }

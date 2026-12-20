@@ -1,5 +1,5 @@
 [package]
-name = "rust-ytm-widget"
+name = "aura-dock"
 version = "0.1.0"
 edition = "2021"
 description = "Lightweight Windows 11 YouTube Music taskbar flyout widget"

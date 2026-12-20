@@ -354,6 +354,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "aura-dock"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cpal",
+ "crossbeam-channel",
+ "directories",
+ "futures-util",
+ "image",
+ "lru",
+ "rand 0.8.8",
+ "raw-window-handle",
+ "reqwest",
+ "ringbuf",
+ "rubato",
+ "rusty_ytdl",
+ "serde",
+ "serde_json",
+ "slint",
+ "slint-build",
+ "souvlaki",
+ "symphonia",
+ "tokio",
+ "toml 0.8.2",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "tray-icon",
+ "window-vibrancy",
+ "windows 0.58.0",
+ "winreg",
+ "winresource",
+ "ytmapi-rs",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5757,42 +5793,6 @@ dependencies = [
  "num-integer",
  "num-traits",
  "realfft",
-]
-
-[[package]]
-name = "rust-ytm-widget"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cpal",
- "crossbeam-channel",
- "directories",
- "futures-util",
- "image",
- "lru",
- "rand 0.8.8",
- "raw-window-handle",
- "reqwest",
- "ringbuf",
- "rubato",
- "rusty_ytdl",
- "serde",
- "serde_json",
- "slint",
- "slint-build",
- "souvlaki",
- "symphonia",
- "tokio",
- "toml 0.8.2",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "tray-icon",
- "window-vibrancy",
- "windows 0.58.0",
- "winreg",
- "winresource",
- "ytmapi-rs",
 ]
 
 [[package]]
