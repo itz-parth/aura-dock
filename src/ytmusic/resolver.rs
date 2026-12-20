@@ -745,8 +745,16 @@ fn is_direct_stream_url(url: &str) -> bool {
         && !lower.contains("manifest.googlevideo.com")
 }
 
+/// Format selector shared by URL resolution and the `yt-dlp -o -` stdout fallback.
+pub(crate) fn ytdlp_audio_format_selector(quality: AudioQuality) -> &'static str {
+    match quality {
+        AudioQuality::High => "bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]/bestaudio[protocol!=m3u8_native][protocol!=m3u8]",
+        AudioQuality::Normal => "bestaudio[ext=m4a][abr<=140][protocol=https]/bestaudio[abr<=140][protocol=https]/bestaudio[protocol=https]/bestaudio[protocol!=m3u8_native][protocol!=m3u8]",
+    }
+}
+
 /// Locates an executable on `PATH`, or in WinGet's Links/Packages directories on Windows.
-fn find_executable(exe_name: &str, winget_package_prefix: &str) -> std::path::PathBuf {
+pub(crate) fn find_executable(exe_name: &str, winget_package_prefix: &str) -> std::path::PathBuf {
     use std::path::PathBuf;
 
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -787,16 +795,13 @@ fn find_executable(exe_name: &str, winget_package_prefix: &str) -> std::path::Pa
 
 /// Resolves a direct audio stream URL using `yt-dlp` (checking PATH and WinGet install dirs,
 /// and hiding the console window on Windows).
-async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<ResolvedStream> {
+pub(crate) async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<ResolvedStream> {
     let video_id = video_id.to_string();
     tokio::task::spawn_blocking(move || {
         use std::process::Command;
 
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
-        let format_selector = match quality {
-            AudioQuality::High => "bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]/bestaudio[protocol!=m3u8_native][protocol!=m3u8]",
-            AudioQuality::Normal => "bestaudio[ext=m4a][abr<=140][protocol=https]/bestaudio[abr<=140][protocol=https]/bestaudio[protocol=https]/bestaudio[protocol!=m3u8_native][protocol!=m3u8]",
-        };
+        let format_selector = ytdlp_audio_format_selector(quality);
 
         let ytdlp_path = find_executable("yt-dlp.exe", "yt-dlp.yt-dlp");
         let deno_path = find_executable("deno.exe", "DenoLand.Deno");
@@ -888,11 +893,13 @@ async fn resolve_via_ytdlp(video_id: &str, quality: AudioQuality) -> Result<Reso
         };
         let bitrate = abr_kbps.map(|k| (k * 1000.0) as u64).unwrap_or(0);
 
+        let header_names: Vec<&str> = http_headers.iter().map(|(k, _)| k.as_str()).collect();
         info!(
             "Resolved {video_id} via yt-dlp ({}): hint={format_hint}, bitrate={bitrate}, content_length={content_length:?}, headers={}",
             ytdlp_path.display(),
             http_headers.len()
         );
+        debug!("yt-dlp stream headers forwarded: {header_names:?}");
 
         Ok(ResolvedStream {
             video_id,
@@ -974,9 +981,18 @@ fn parse_flat_json_headers(json: &str) -> Vec<(String, String)> {
         let Some(value) = parse_str(&mut chars) else {
             break;
         };
-        let allowed = key.eq_ignore_ascii_case("user-agent")
-            || key.eq_ignore_ascii_case("referer")
-            || key.eq_ignore_ascii_case("origin");
+        let lower_key = key.to_ascii_lowercase();
+        let allowed = matches!(
+            lower_key.as_str(),
+            "user-agent"
+                | "accept"
+                | "accept-language"
+                | "referer"
+                | "origin"
+                | "sec-fetch-mode"
+                | "sec-fetch-site"
+                | "sec-fetch-dest"
+        );
         if allowed && !value.is_empty() {
             headers.push((key, value));
         }
@@ -1059,10 +1075,34 @@ mod tests {
     fn parse_flat_json_headers_extracts_ytdlp_headers() {
         let raw = r#"{"User-Agent": "Mozilla/5.0 (Windows NT 10.0)", "Referer": "https://music.youtube.com/", "Origin": "https://music.youtube.com", "Accept": "text/html,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9", "Range": "bytes=0-1", "Host": "example.com", "Sec-Fetch-Mode": "navigate"}"#;
         let parsed = parse_flat_json_headers(raw);
-        assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0], ("User-Agent".to_string(), "Mozilla/5.0 (Windows NT 10.0)".to_string()));
-        assert_eq!(parsed[1], ("Referer".to_string(), "https://music.youtube.com/".to_string()));
-        assert_eq!(parsed[2], ("Origin".to_string(), "https://music.youtube.com".to_string()));
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(
+            parsed[0],
+            (
+                "User-Agent".to_string(),
+                "Mozilla/5.0 (Windows NT 10.0)".to_string()
+            )
+        );
+        assert_eq!(
+            parsed[1],
+            ("Referer".to_string(), "https://music.youtube.com/".to_string())
+        );
+        assert_eq!(
+            parsed[2],
+            ("Origin".to_string(), "https://music.youtube.com".to_string())
+        );
+        assert_eq!(
+            parsed[3],
+            ("Accept".to_string(), "text/html,*/*;q=0.8".to_string())
+        );
+        assert_eq!(
+            parsed[4],
+            ("Accept-Language".to_string(), "en-US,en;q=0.9".to_string())
+        );
+        assert_eq!(
+            parsed[5],
+            ("Sec-Fetch-Mode".to_string(), "navigate".to_string())
+        );
     }
 
     #[test]

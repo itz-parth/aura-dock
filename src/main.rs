@@ -525,6 +525,7 @@ async fn run_controller(
                         vid,
                         resolved,
                         Some(re_resolve),
+                        Some(quality),
                     );
                     let _ = tx_stream
                         .send(ControllerMsg::StreamReady {
