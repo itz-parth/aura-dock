@@ -1,5 +1,5 @@
-// Compact left-side Windows 11 Taskbar Pill component for Aura-Dock.
-// Self-contained (no import of theme.slint) so it compiles independently or alongside MainWindow.
+
+
 
 export component TaskbarPill inherits Window {
     title: "Aura-Dock Pill";
@@ -8,27 +8,27 @@ export component TaskbarPill inherits Window {
     no-frame: true;
     background: transparent;
 
-    // Theme & playback properties
+
     in property <bool> is-dark: true;
-    // 0 = Stopped, 1 = Buffering, 2 = Playing, 3 = Paused
+
     in property <int> playback-status: 0;
     in property <string> track-label: "";
     in property <string> time-text: "";
     in property <image> album-art;
     in property <bool> has-album-art: false;
-    // Driven by Rust timer at <= 12 FPS strictly while Playing
+
     in property <float> wave-phase: 0.0;
-    // Playback progress 0.0..=1.0 for the slim bottom edge progress line
+
     in property <float> progress-fraction: 0.0;
 
-    // Interaction callbacks
+
     callback pill-clicked();
     callback play-pause-clicked();
     callback next-clicked();
     callback volume-scroll(float);
     callback right-clicked();
 
-    // Self-contained Aura theme tokens
+
     property <color> bg-pill: root.is-dark ? #141622d9 : #f4f6fce6;
     property <color> bg-pill-hover: root.is-dark ? #1c2033e6 : #eaeffae6;
     property <color> border-pill: root.is-dark ? #ffffff22 : #0f172a1c;
@@ -51,7 +51,7 @@ export component TaskbarPill inherits Window {
 
         animate background { duration: 120ms; }
 
-        // Body interaction area (sits behind the right-side inline icon buttons)
+
         body-ta := TouchArea {
             width: 100%;
             height: 100%;
@@ -79,7 +79,7 @@ export component TaskbarPill inherits Window {
             spacing: 7px;
             alignment: center;
 
-            // Left: 28x28 rounded album art thumbnail (when playing/paused) or Aura-Dock mini icon
+
             Rectangle {
                 width: 28px;
                 height: 28px;
@@ -97,7 +97,7 @@ export component TaskbarPill inherits Window {
                     image-fit: cover;
                 }
 
-                // Idle / fallback mini Aura-Dock waveform glyph
+
                 if !root.has-album-art || root.playback-status == 0: HorizontalLayout {
                     width: 100%;
                     height: 100%;
@@ -128,7 +128,7 @@ export component TaskbarPill inherits Window {
                 }
             }
 
-            // Center-left: music note glyph + elided track label (+ subtle time when active)
+
             VerticalLayout {
                 horizontal-stretch: 1;
                 alignment: center;
@@ -138,7 +138,7 @@ export component TaskbarPill inherits Window {
                     spacing: 4px;
                     alignment: start;
 
-                    // Crisp monochrome music note vector icon
+
                     Path {
                         width: 10px;
                         height: 10px;
@@ -171,8 +171,8 @@ export component TaskbarPill inherits Window {
                 }
             }
 
-            // Center-right: compact 7-bar cyan-to-purple waveform visualizer
-            // Hidden when Stopped (0), static subtle bars when Buffering/Paused (1/3), animated when Playing (2)
+
+
             if root.playback-status != 0: HorizontalLayout {
                 width: 26px;
                 height: 18px;
@@ -200,12 +200,12 @@ export component TaskbarPill inherits Window {
                 }
             }
 
-            // Right: inline Play/Pause and Next icon buttons
+
             HorizontalLayout {
                 spacing: 2px;
                 alignment: end;
 
-                // Play / Pause button
+
                 Rectangle {
                     width: 26px;
                     height: 26px;
@@ -226,7 +226,7 @@ export component TaskbarPill inherits Window {
                         }
                     }
 
-                    // Pause icon when Playing (2)
+
                     if root.playback-status == 2: Path {
                         width: 12px;
                         height: 12px;
@@ -238,7 +238,7 @@ export component TaskbarPill inherits Window {
                         fill: root.text-primary;
                     }
 
-                    // Play icon otherwise
+
                     if root.playback-status != 2: Path {
                         width: 12px;
                         height: 12px;
@@ -251,7 +251,7 @@ export component TaskbarPill inherits Window {
                     }
                 }
 
-                // Next button
+
                 Rectangle {
                     width: 26px;
                     height: 26px;
@@ -286,7 +286,7 @@ export component TaskbarPill inherits Window {
             }
         }
 
-        // Slim 2px cyan-to-purple gradient progress line along bottom edge when active
+
         if root.playback-status != 0: Rectangle {
             x: 0px;
             y: parent.height - 2px;

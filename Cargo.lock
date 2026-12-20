@@ -5764,7 +5764,6 @@ name = "rust-ytm-widget"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytes",
  "cpal",
  "crossbeam-channel",
  "directories",

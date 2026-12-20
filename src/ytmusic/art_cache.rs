@@ -9,13 +9,10 @@ use tracing::debug;
 
 use crate::state::AlbumArtRgba;
 
-/// Target album art dimensions (128x128 RGBA8 = 64 KB per entry).
 pub const ART_SIZE: u32 = 128;
 
-/// Maximum number of album art entries retained in memory (~1.28 MB total).
 pub const MAX_ART_CACHE_ITEMS: usize = 20;
 
-/// Thread-safe bounded LRU cache for 128x128 RGBA8 album art thumbnails.
 #[derive(Clone)]
 pub struct ArtCache {
     client: Client,
@@ -23,12 +20,10 @@ pub struct ArtCache {
 }
 
 impl ArtCache {
-    /// Creates a new `ArtCache` capped at `MAX_ART_CACHE_ITEMS` (20).
     pub fn new(client: Client) -> Self {
         Self::with_capacity(client, MAX_ART_CACHE_ITEMS)
     }
 
-    /// Creates a new `ArtCache` with a custom capacity (clamped to at least 1).
     pub fn with_capacity(client: Client, capacity: usize) -> Self {
         let cap = NonZeroUsize::new(capacity.max(1)).expect("capacity >= 1");
         Self {
@@ -37,12 +32,10 @@ impl ArtCache {
         }
     }
 
-    /// Returns cached album art for `url` if already present, promoting it to MRU.
     pub fn get_cached(&self, url: &str) -> Option<AlbumArtRgba> {
         self.cache.lock().ok()?.get(url).cloned()
     }
 
-    /// Fetches `url` (or returns cached entry), decodes it, and downscales to 128x128 RGBA8.
     pub async fn get_or_fetch(&self, url: &str) -> Result<AlbumArtRgba> {
         if url.trim().is_empty() {
             anyhow::bail!("Thumbnail URL is empty");
@@ -77,37 +70,8 @@ impl ArtCache {
 
         Ok(art)
     }
-
-    /// Inserts a pre-decoded `AlbumArtRgba` into the LRU cache.
-    #[allow(dead_code)]
-    pub fn insert(&self, url: impl Into<String>, art: AlbumArtRgba) {
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.put(url.into(), art);
-        }
-    }
-
-    /// Returns the number of items currently in the cache.
-    #[allow(dead_code)]
-    pub fn len(&self) -> usize {
-        self.cache.lock().map(|g| g.len()).unwrap_or(0)
-    }
-
-    /// Returns `true` if the cache is empty.
-    #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Clears all cached thumbnails.
-    #[allow(dead_code)]
-    pub fn clear(&self) {
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.clear();
-        }
-    }
 }
 
-/// Decodes encoded image bytes (JPEG/PNG/WebP) and downscales to `128x128` RGBA8.
 pub fn downscale_to_rgba128(raw_bytes: &[u8]) -> Result<AlbumArtRgba> {
     let img = image::load_from_memory(raw_bytes).context("Failed to decode thumbnail image")?;
     let resized = img.resize_to_fill(ART_SIZE, ART_SIZE, FilterType::Triangle);
@@ -140,17 +104,25 @@ mod tests {
     fn lru_cache_evicts_above_20_items() {
         let cache = ArtCache::new(Client::new());
         for i in 0..25u8 {
-            cache.insert(format!("https://example.com/{i}.jpg"), dummy_art(i));
+            cache
+                .cache
+                .lock()
+                .unwrap()
+                .put(format!("https://example.com/{i}.jpg"), dummy_art(i));
         }
 
-        assert_eq!(cache.len(), MAX_ART_CACHE_ITEMS);
-        // Oldest 5 entries (0..5) should have been evicted.
+        assert_eq!(cache.cache.lock().unwrap().len(), MAX_ART_CACHE_ITEMS);
+
         for i in 0..5u8 {
-            assert!(cache.get_cached(&format!("https://example.com/{i}.jpg")).is_none());
+            assert!(cache
+                .get_cached(&format!("https://example.com/{i}.jpg"))
+                .is_none());
         }
-        // Newest 20 entries (5..25) should still be present.
+
         for i in 5..25u8 {
-            assert!(cache.get_cached(&format!("https://example.com/{i}.jpg")).is_some());
+            assert!(cache
+                .get_cached(&format!("https://example.com/{i}.jpg"))
+                .is_some());
         }
     }
 

@@ -5,7 +5,7 @@ import { TrackItem, PlaylistItem } from "queue.slint";
 export component SearchView inherits VerticalLayout {
     in property <[TrackItem]> results: [];
     in property <[PlaylistItem]> playlist-results: [];
-    in property <int> search-mode: 0; // 0 = Songs, 1 = Playlists
+    in property <int> search-mode: 0;
     in property <bool> is-searching: false;
     in-out property <string> query-text: "";
 
@@ -22,7 +22,7 @@ export component SearchView inherits VerticalLayout {
     spacing: 8px;
     padding: 4px;
 
-    // Rounded search box with vector magnifying glass & clear button + primary Go button
+
     Rectangle {
         height: 36px;
         border-radius: 10px;
@@ -125,7 +125,7 @@ export component SearchView inherits VerticalLayout {
         }
     }
 
-    // Songs / Playlists filter chips
+
     HorizontalLayout {
         height: 26px;
         spacing: 6px;
@@ -170,7 +170,7 @@ export component SearchView inherits VerticalLayout {
         horizontal-alignment: center;
     }
 
-    // Empty state
+
     if !root.is-searching && ((root.search-mode == 0 && root.results.length == 0) || (root.search-mode == 1 && root.playlist-results.length == 0)): Rectangle {
         vertical-stretch: 1;
         Text {
@@ -184,7 +184,7 @@ export component SearchView inherits VerticalLayout {
         }
     }
 
-    // Songs results
+
     if root.search-mode == 0 && root.results.length > 0: ListView {
         vertical-stretch: 1;
         for item[idx] in root.results: Rectangle {
@@ -215,7 +215,7 @@ export component SearchView inherits VerticalLayout {
                     vertical-alignment: center;
                 }
 
-                // 40x40 rounded thumbnail
+
                 Rectangle {
                     width: 40px;
                     height: 40px;
@@ -265,7 +265,7 @@ export component SearchView inherits VerticalLayout {
                     }
                 }
 
-                // Play button
+
                 Rectangle {
                     width: 26px;
                     height: 26px;
@@ -292,7 +292,7 @@ export component SearchView inherits VerticalLayout {
                     }
                 }
 
-                // Enqueue button
+
                 Rectangle {
                     width: 26px;
                     height: 26px;
@@ -322,7 +322,7 @@ export component SearchView inherits VerticalLayout {
         }
     }
 
-    // Playlist results
+
     if root.search-mode == 1 && root.playlist-results.length > 0: ListView {
         vertical-stretch: 1;
         for pl[idx] in root.playlist-results: Rectangle {

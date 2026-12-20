@@ -1,3 +1,4 @@
+use super::buffer::RingBufferState;
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::pin::Pin;
@@ -16,149 +17,25 @@ use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use crate::state::AudioQuality;
-use crate::ytmusic::resolver::{
-    find_executable, ytdlp_audio_format_selector, ResolvedStream,
-};
+use crate::ytmusic::resolver::{find_executable, ytdlp_audio_format_selector, ResolvedStream};
 
-/// 3 MB circular byte buffer capacity (matches architecture memory budget).
 pub const BUFFER_CAPACITY: usize = 3 * 1024 * 1024;
 
-/// HTTP Range chunk size (512 KB, within the 256 KB - 512 KB target range)
-/// for faster initial MP4/sidx probing and fewer round trips.
 pub const CHUNK_SIZE: usize = 512 * 1024;
 
-/// Smaller first request for fast decoder probing, including after a seek.
 pub const INITIAL_CHUNK_SIZE: usize = 64 * 1024;
 
-/// Maximum consecutive transient network retries before triggering re-resolve or erroring.
 const MAX_CHUNK_RETRIES: usize = 3;
 const MAX_RE_RESOLVES: usize = 2;
 
-/// Callback invoked when a stream URL returns HTTP 403/410 or drops persistently,
-/// allowing the Async Controller to re-resolve a fresh URL for `video_id`.
 pub type ReResolveFn = Arc<
     dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<ResolvedStream>> + Send>> + Send + Sync,
 >;
 
-/// Configuration for the `yt-dlp -o -` stdout fallback used when the CDN rejects direct
-/// HTTP Range requests before any byte has been buffered.
 #[derive(Clone, Debug)]
 struct YtDlpFallback {
     video_id: String,
     format_selector: String,
-}
-
-struct RingBufferState {
-    buf: Vec<u8>,
-    head: usize,
-    len: usize,
-    buffer_start_offset: u64,
-    read_offset: u64,
-    total_len: Option<u64>,
-    eof: bool,
-    error: Option<String>,
-    generation: u64,
-    closed: bool,
-    /// True once the source has switched to the non-seekable `yt-dlp` stdout pipe.
-    sequential: bool,
-}
-
-impl RingBufferState {
-    fn new(capacity: usize, total_len: Option<u64>) -> Self {
-        Self {
-            buf: vec![0u8; capacity],
-            head: 0,
-            len: 0,
-            buffer_start_offset: 0,
-            read_offset: 0,
-            total_len,
-            eof: false,
-            error: None,
-            generation: 0,
-            closed: false,
-            sequential: false,
-        }
-    }
-
-    #[inline]
-    fn capacity(&self) -> usize {
-        self.buf.len()
-    }
-
-    #[inline]
-    fn buffer_end_offset(&self) -> u64 {
-        self.buffer_start_offset + self.len as u64
-    }
-
-    #[inline]
-    fn unread_bytes(&self) -> usize {
-        self.buffer_end_offset().saturating_sub(self.read_offset) as usize
-    }
-
-    #[inline]
-    fn compute_buffered_fraction(&self) -> f32 {
-        if let Some(total) = self.total_len.filter(|&t| t > 0) {
-            (self.buffer_end_offset() as f32 / total as f32).clamp(0.0, 1.0)
-        } else {
-            (self.unread_bytes() as f32 / self.capacity().max(1) as f32).clamp(0.0, 1.0)
-        }
-    }
-
-    /// Appends `data` to the circular buffer, preserving unread bytes and advancing `head`
-    /// only over already-consumed bytes if needed.
-    fn push_bytes(&mut self, data: &[u8]) {
-        let cap = self.capacity();
-        if cap == 0 || data.is_empty() {
-            return;
-        }
-        debug_assert!(data.len() <= cap - self.unread_bytes());
-
-        let old_len = self.len;
-        let new_len = old_len + data.len();
-        if new_len > cap {
-            let overflow = new_len - cap;
-            self.head = (self.head + overflow) % cap;
-            self.buffer_start_offset += overflow as u64;
-            self.len = cap;
-            let write_idx = (self.head + (cap - data.len())) % cap;
-            self.copy_in(write_idx, data);
-        } else {
-            let write_idx = (self.head + old_len) % cap;
-            self.len = new_len;
-            self.copy_in(write_idx, data);
-        }
-    }
-
-    fn copy_in(&mut self, start_idx: usize, data: &[u8]) {
-        let cap = self.capacity();
-        let first = (cap - start_idx).min(data.len());
-        self.buf[start_idx..start_idx + first].copy_from_slice(&data[..first]);
-        if first < data.len() {
-            let rem = data.len() - first;
-            self.buf[..rem].copy_from_slice(&data[first..]);
-        }
-    }
-
-    /// Reads up to `out.len()` unread bytes starting at `self.read_offset`.
-    fn read_available(&mut self, out: &mut [u8]) -> usize {
-        let avail = self.unread_bytes();
-        let to_copy = out.len().min(avail);
-        if to_copy == 0 {
-            return 0;
-        }
-
-        let cap = self.capacity();
-        let rel = (self.read_offset - self.buffer_start_offset) as usize;
-        let start_idx = (self.head + rel) % cap;
-        let first = (cap - start_idx).min(to_copy);
-        out[..first].copy_from_slice(&self.buf[start_idx..start_idx + first]);
-        if first < to_copy {
-            let rem = to_copy - first;
-            out[first..to_copy].copy_from_slice(&self.buf[..rem]);
-        }
-        self.read_offset += to_copy as u64;
-        to_copy
-    }
 }
 
 struct SharedStream {
@@ -195,15 +72,11 @@ impl SharedStream {
     }
 }
 
-/// Seekable synchronous `Read + Seek` media source backed by an async `reqwest` HTTP Range
-/// fetcher and a 3 MB circular byte buffer.
 pub struct HttpRangeMediaSource {
     shared: Arc<SharedStream>,
 }
 
 impl HttpRangeMediaSource {
-    /// Creates a new `HttpRangeMediaSource` and spawns its background HTTP Range fetcher
-    /// on the provided Tokio runtime `handle`.
     pub fn new(
         handle: &Handle,
         client: Client,
@@ -223,7 +96,6 @@ impl HttpRangeMediaSource {
         )
     }
 
-    /// Creates a new `HttpRangeMediaSource` with a custom circular buffer capacity.
     pub fn with_capacity(
         handle: &Handle,
         client: Client,
@@ -266,28 +138,6 @@ impl HttpRangeMediaSource {
         Self { shared }
     }
 
-    /// Returns the total byte length if known.
-    #[allow(dead_code)]
-    pub fn total_len(&self) -> Option<u64> {
-        self.shared.state.lock().ok().and_then(|s| s.total_len)
-    }
-
-    /// Returns a lock-free `AtomicU32` handle storing `buffered_fraction` (`f32::to_bits`).
-    /// Updated on every chunk write and seek so the decoder thread can read it without locking.
-    #[allow(dead_code)]
-    pub fn buffered_fraction_handle(&self) -> Arc<AtomicU32> {
-        Arc::clone(&self.shared.buffered_bits)
-    }
-
-    /// Returns the fraction of the stream currently buffered ahead of `read_offset` (0.0..=1.0).
-    #[allow(dead_code)]
-    pub fn buffered_fraction(&self) -> f32 {
-        f32::from_bits(self.shared.buffered_bits.load(Ordering::Relaxed))
-    }
-
-    /// Returns a lightweight, cloneable handle for reading buffered statistics from another
-    /// thread (e.g. the decoder thread) without retaining the `Read + Seek` source itself.
-    #[allow(dead_code)]
     pub fn stats(&self) -> StreamStats {
         StreamStats {
             shared: Arc::clone(&self.shared),
@@ -295,19 +145,12 @@ impl HttpRangeMediaSource {
     }
 }
 
-/// Cloneable, thread-safe handle exposing buffered-stream statistics.
-///
-/// Obtained via [`HttpRangeMediaSource::stats`]; safe to hold alongside the source because it
-/// only shares the underlying `Arc<SharedStream>`.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub struct StreamStats {
     shared: Arc<SharedStream>,
 }
 
-#[allow(dead_code)]
 impl StreamStats {
-    /// Logs the initial HTTP response details when the decoder cannot identify the stream.
     pub fn log_probe_failure(&self, error: &dyn std::fmt::Display) {
         if let Ok(probe) = self.shared.probe.lock() {
             warn!(
@@ -320,13 +163,10 @@ impl StreamStats {
         }
     }
 
-    /// Returns the fraction (0.0..=1.0) of the stream buffered ahead of the read cursor.
     pub fn buffered_fraction(&self) -> f32 {
         f32::from_bits(self.shared.buffered_bits.load(Ordering::Relaxed))
     }
 
-    /// Takes and clears the last fatal stream error, if any, so the decoder thread can
-    /// surface the underlying HTTP/network failure instead of a generic Symphonia probe error.
     pub fn take_error(&self) -> Option<String> {
         self.shared
             .last_error
@@ -370,8 +210,6 @@ impl Read for HttpRangeMediaSource {
                 return Ok(n);
             }
 
-            // Surface a recorded fatal fetcher error before reporting EOF so the UI shows
-            // the real HTTP/network failure instead of Symphonia's generic "end of stream".
             if let Some(err) = &state.error {
                 return Err(io::Error::other(err.clone()));
             }
@@ -436,7 +274,6 @@ impl Seek for HttpRangeMediaSource {
 
         let target = target as u64;
 
-        // Fast path: target is already inside our 3 MB circular buffer (0 ms network latency).
         if target >= state.buffer_start_offset && target <= state.buffer_end_offset() {
             state.read_offset = target;
             self.shared.sync_buffered_fraction(&state);
@@ -444,7 +281,6 @@ impl Seek for HttpRangeMediaSource {
             return Ok(target);
         }
 
-        // Cache miss: reset buffer at `target`, bump generation, and wake the async fetcher.
         state.generation = state.generation.wrapping_add(1);
         state.head = 0;
         state.len = 0;
@@ -474,13 +310,11 @@ impl MediaSource for HttpRangeMediaSource {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        self.shared.state.lock().ok().and_then(|s| {
-            if s.sequential {
-                None
-            } else {
-                s.total_len
-            }
-        })
+        self.shared
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| if s.sequential { None } else { s.total_len })
     }
 }
 
@@ -528,12 +362,11 @@ async fn run_fetcher(
                     shared.cv.notify_all();
                 }
             }
-            // Park until a seek or drop happens.
+
             shared.seek_notify.notified().await;
             continue;
         }
 
-        // Wait until the circular buffer has room for at least some data before issuing a Range GET.
         wait_for_buffer_space(&shared, generation).await;
 
         let chunk_size = if initial_fetch {
@@ -551,8 +384,7 @@ async fn run_fetcher(
             &client,
             &current_url,
             &current_headers,
-            fetch_offset,
-            range_end,
+            fetch_offset..=range_end,
             total_len,
             generation,
         );
@@ -574,9 +406,8 @@ async fn run_fetcher(
                 if let Ok(mut state) = shared.state.lock() {
                     if state.generation == generation {
                         if let Some(total) = total_bytes {
-                            // Never shrink a resolved total length: some CDNs answer a
-                            // query-range chunk with HTTP 200 + Content-Length of just that chunk.
-                            state.total_len = Some(state.total_len.map_or(total, |old| old.max(total)));
+                            state.total_len =
+                                Some(state.total_len.map_or(total, |old| old.max(total)));
                         }
                         if reached_eof
                             || state
@@ -599,14 +430,8 @@ async fn run_fetcher(
                     let reason = format!(
                         "Stream URL rejected (HTTP {status}) after {MAX_RE_RESOLVES} re-resolves"
                     );
-                    if try_ytdlp_fallback(
-                        &shared,
-                        &fallback,
-                        generation,
-                        fetch_offset,
-                        &reason,
-                    )
-                    .await
+                    if try_ytdlp_fallback(&shared, &fallback, generation, fetch_offset, &reason)
+                        .await
                     {
                         return;
                     }
@@ -684,8 +509,6 @@ async fn run_fetcher(
     }
 }
 
-/// Attempts to serve the stream sequentially from `yt-dlp -o -` stdout when the direct
-/// HTTP fetch was rejected before a single byte reached the ring buffer.
 async fn try_ytdlp_fallback(
     shared: &Arc<SharedStream>,
     fallback: &Option<YtDlpFallback>,
@@ -724,7 +547,8 @@ async fn try_ytdlp_fallback(
     let shared_pipe = Arc::clone(shared);
     let video_id = spec.video_id.clone();
     let result =
-        tokio::task::spawn_blocking(move || pump_ytdlp_stdout(&shared_pipe, &spec, generation)).await;
+        tokio::task::spawn_blocking(move || pump_ytdlp_stdout(&shared_pipe, &spec, generation))
+            .await;
     match result {
         Ok(Ok(())) => {
             info!("yt-dlp stdout fallback stream ended for {video_id}");
@@ -739,7 +563,6 @@ async fn try_ytdlp_fallback(
     true
 }
 
-/// Runs `yt-dlp ... -o -` and pumps its stdout through a `ReadOnlySource` into the ring buffer.
 fn pump_ytdlp_stdout(
     shared: &Arc<SharedStream>,
     spec: &YtDlpFallback,
@@ -763,8 +586,6 @@ fn pump_ytdlp_stdout(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    // Ignore a stale Deno PATH if the parent process had one; yt-dlp needs it for YouTube
-    // challenge solving on some formats.
     let deno_path = find_executable("deno.exe", "DenoLand.Deno");
     if deno_path.is_file() {
         if let Some(deno_dir) = deno_path.parent() {
@@ -865,8 +686,6 @@ fn pump_ytdlp_stdout(
     Ok(())
 }
 
-/// Pushes sequentially streamed bytes into the ring buffer, waiting for the reader to drain
-/// space when full. Returns `false` if the source was closed or sought (generation changed).
 fn push_pipe_bytes(shared: &Arc<SharedStream>, generation: u64, data: &[u8]) -> bool {
     let mut written = 0usize;
     while written < data.len() {
@@ -934,11 +753,11 @@ async fn fetch_range_chunk(
     client: &Client,
     url: &str,
     headers: &[(String, String)],
-    fetch_offset: u64,
-    range_end: u64,
+    range: std::ops::RangeInclusive<u64>,
     known_total: Option<u64>,
     generation: u64,
 ) -> std::result::Result<ChunkOutcome, FetchError> {
+    let (fetch_offset, range_end) = range.into_inner();
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(FetchError::Fatal(format!(
             "Invalid stream URL (len={})",
@@ -1004,7 +823,7 @@ async fn fetch_range_chunk(
             "Stream HTTP response at byte 0"
         );
     }
-    // Diagnostic logging for non-2xx responses at offset 0.
+
     if fetch_offset == 0 && !status.is_success() {
         let content_type = response_content_type.as_deref().unwrap_or("unknown");
         let mut response_header_names = Vec::new();
@@ -1022,7 +841,6 @@ async fn fetch_range_chunk(
             "HTTP error response for stream URL"
         );
 
-        // Capture first 256 bytes of error body for diagnostics.
         let mut body = response.bytes_stream();
         let mut body_prefix = Vec::new();
         while let Some(Ok(chunk)) = body.next().await {
@@ -1043,7 +861,6 @@ async fn fetch_range_chunk(
             }
         }
 
-        // Log body prefix as hex or string for debugging.
         if !body_prefix.is_empty() {
             let body_str = String::from_utf8_lossy(&body_prefix);
             warn!(body_prefix = %body_str, "Error response body (first 256 bytes)");
@@ -1114,8 +931,6 @@ async fn fetch_range_chunk(
         }
         received_any = true;
 
-        // If the server ignored the requested range (HTTP 200 with the full body), drop the
-        // leading bytes so the remaining body is written at the correct buffer offset.
         let data = strip_leading_skipped_bytes(&chunk[..], &mut skip_remaining);
         if data.is_empty() {
             continue;
@@ -1163,7 +978,6 @@ async fn fetch_range_chunk(
     }
 
     if !received_any {
-        // An empty success response before the known end of the file is a failure, not EOF.
         if total_bytes.is_some_and(|t| fetch_offset >= t) {
             return Ok(ChunkOutcome::Completed {
                 total_bytes,
@@ -1194,13 +1008,6 @@ fn set_fatal_error(shared: &Arc<SharedStream>, generation: u64, msg: String) {
     }
 }
 
-/// Builds the request URL and `Range` header value for a byte-range chunk.
-///
-/// `googlevideo.com` accepts the standard `Range: bytes=start-end` header and replies with
-/// HTTP 206 + `Content-Range` (verified against the live CDN). The older `?range=start-end`
-/// query form must NOT be used: it returns HTTP 200 with `Content-Length` equal to only the
-/// requested chunk and no `Content-Range`, which made the stream look 64 KiB long and caused
-/// a premature EOF during probing.
 fn build_range_request(
     url: &str,
     fetch_offset: u64,
@@ -1213,18 +1020,14 @@ fn build_range_request(
     )
 }
 
-/// Extracts the IPv6 address from a URL's `ip=` query parameter (URL-encoded).
-/// Returns `None` if no `ip=` parameter is present or it's not an IPv6 address.
 fn extract_ipv6_from_url(url: &str) -> Option<String> {
-    // Look for `ip=` or `&ip=` in the query string.
     let query_start = url.find('?')?;
     let query = &url[query_start + 1..];
-    
+
     for param in query.split('&') {
         if let Some(value) = param.strip_prefix("ip=") {
-            // URL-decode the value (replace %3A with :).
             let decoded = value.replace("%3A", ":").replace("%3a", ":");
-            // Basic IPv6 validation: contains colons and hex digits.
+
             if decoded.contains(':') && decoded.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
                 return Some(decoded);
             }
@@ -1233,7 +1036,6 @@ fn extract_ipv6_from_url(url: &str) -> Option<String> {
     None
 }
 
-/// Parses `bytes start-end/total` from an HTTP `Content-Range` header.
 fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
     let value = header?.trim();
     let (_, total_str) = value.split_once('/')?;
@@ -1243,18 +1045,10 @@ fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
     total_str.trim().parse::<u64>().ok()
 }
 
-/// Parses an HTTP `Content-Length` header value.
 fn parse_content_length(header: Option<&str>) -> Option<u64> {
     header?.trim().parse::<u64>().ok()
 }
 
-/// Determines the stream's total byte length and any leading bytes to discard for a response.
-///
-/// `known_total` comes from the resolver (e.g. yt-dlp's reported file size) and is never
-/// shrunk by a response's `Content-Length`. A 200 response without `Content-Range` may be:
-///   - the full file because the server ignored `Range` (body starts at byte 0; skip prefix), or
-///   - just the requested chunk (body starts at `fetch_offset`; no prefix skip).
-/// We distinguish them by comparing `Content-Length` against the known total length.
 fn compute_range_metadata(
     status: StatusCode,
     content_range: Option<&str>,
@@ -1290,7 +1084,6 @@ fn compute_range_metadata(
     }
 }
 
-/// Consumes up to `*skip_remaining` bytes from the front of `data` and returns the remainder.
 fn strip_leading_skipped_bytes<'a>(data: &'a [u8], skip_remaining: &mut u64) -> &'a [u8] {
     if *skip_remaining == 0 {
         return data;
@@ -1303,28 +1096,6 @@ fn strip_leading_skipped_bytes<'a>(data: &'a [u8], skip_remaining: &mut u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ring_buffer_wrap_and_in_buffer_seek() {
-        let mut rb = RingBufferState::new(16, Some(24));
-        rb.push_bytes(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert_eq!(rb.unread_bytes(), 10);
-
-        let mut out = [0u8; 6];
-        assert_eq!(rb.read_available(&mut out), 6);
-        assert_eq!(out, [0, 1, 2, 3, 4, 5]);
-        assert_eq!(rb.read_offset, 6);
-
-        // Push 10 more bytes; total capacity is 16, so oldest 4 consumed bytes are overwritten.
-        rb.push_bytes(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
-        assert_eq!(rb.buffer_start_offset, 4);
-        assert_eq!(rb.buffer_end_offset(), 20);
-        assert_eq!(rb.unread_bytes(), 14);
-
-        let mut out2 = [0u8; 14];
-        assert_eq!(rb.read_available(&mut out2), 14);
-        assert_eq!(out2, [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
-    }
 
     #[test]
     fn parse_content_range_header() {
@@ -1352,13 +1123,10 @@ mod tests {
         assert_eq!(total, Some(5_000_000));
         assert_eq!(skip, 524_288);
 
-        // Offset 0: full body from the start, no prefix skipped.
-        let (total0, skip0) =
-            compute_range_metadata(StatusCode::OK, None, Some("1234"), 0, None);
+        let (total0, skip0) = compute_range_metadata(StatusCode::OK, None, Some("1234"), 0, None);
         assert_eq!(total0, Some(1234));
         assert_eq!(skip0, 0);
 
-        // Normal 206 response: total from Content-Range and no skip.
         let (total206, skip206) = compute_range_metadata(
             StatusCode::PARTIAL_CONTENT,
             Some("bytes 1024-2047/4096"),
@@ -1372,7 +1140,6 @@ mod tests {
 
     #[test]
     fn partial_200_chunk_does_not_shrink_known_total_or_skip_prefix() {
-        // googlevideo `?range=` returns 200 + Content-Length == chunk length, no Content-Range.
         let (total, skip) =
             compute_range_metadata(StatusCode::OK, None, Some("65536"), 0, Some(6_903_785));
         assert_eq!(total, Some(6_903_785));
@@ -1386,8 +1153,13 @@ mod tests {
 
     #[test]
     fn full_200_body_at_nonzero_offset_skips_prefix() {
-        let (total, skip) =
-            compute_range_metadata(StatusCode::OK, None, Some("6903785"), 65536, Some(6_903_785));
+        let (total, skip) = compute_range_metadata(
+            StatusCode::OK,
+            None,
+            Some("6903785"),
+            65536,
+            Some(6_903_785),
+        );
         assert_eq!(total, Some(6_903_785));
         assert_eq!(skip, 65536);
     }
@@ -1423,8 +1195,6 @@ mod tests {
         assert_eq!(hdr2.as_deref(), Some("bytes=1024-2047"));
     }
 
-    /// Real end-to-end check: resolves via yt-dlp, streams through reqwest Range chunks,
-    /// probes with Symphonia, and decodes the first audio frames.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires network access and yt-dlp"]
     async fn live_stream_probes_and_decodes_first_packets() {
@@ -1443,20 +1213,19 @@ mod tests {
             .build()
             .expect("reqwest client");
         let handle = Handle::current();
-        let source = HttpRangeMediaSource::new(
-            &handle,
-            client,
-            video_id.to_string(),
-            stream,
-            None,
-            None,
-        );
+        let source =
+            HttpRangeMediaSource::new(&handle, client, video_id.to_string(), stream, None, None);
         let stats = source.stats();
         let mss = symphonia::core::io::MediaSourceStream::new(Box::new(source), Default::default());
         let mut hint = Hint::new();
         hint.with_extension("m4a");
         let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+            .format(
+                &hint,
+                mss,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
             .unwrap_or_else(|e| {
                 let fatal = stats.take_error();
                 panic!("probe failed: {e}; fetcher error: {fatal:?}");
@@ -1488,8 +1257,6 @@ mod tests {
         assert!(decoded > 0, "expected decoded frames, got {decoded}");
     }
 
-    /// Forces the direct HTTP path to receive 403 from a local server, then verifies the
-    /// `yt-dlp -o -` stdout fallback streams, probes, and decodes audio packets.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires network access and yt-dlp"]
     async fn live_403_triggers_ytdlp_pipe_fallback_and_decodes() {
@@ -1500,7 +1267,6 @@ mod tests {
         use symphonia::core::meta::MetadataOptions;
         use symphonia::core::probe::Hint;
 
-        // Minimal HTTP server that always answers 403 Forbidden.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind 403 server");
         let addr = listener.local_addr().expect("local addr");
         let _server = thread::spawn(move || {
@@ -1546,7 +1312,12 @@ mod tests {
         let mut hint = Hint::new();
         hint.with_extension("m4a");
         let probed = symphonia::default::get_probe()
-            .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+            .format(
+                &hint,
+                mss,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
             .unwrap_or_else(|e| {
                 let fatal = stats.take_error();
                 panic!("fallback probe failed: {e}; fetcher error: {fatal:?}");
@@ -1575,6 +1346,9 @@ mod tests {
                 decoded += 1;
             }
         }
-        assert!(decoded > 0, "expected decoded frames from fallback, got {decoded}");
+        assert!(
+            decoded > 0,
+            "expected decoded frames from fallback, got {decoded}"
+        );
     }
 }

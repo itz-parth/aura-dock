@@ -8,8 +8,6 @@ const PERSONALIZE_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\The
 #[cfg(windows)]
 const APPS_USE_LIGHT_THEME: &str = "AppsUseLightTheme";
 
-/// Reads `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`.
-/// Returns `true` when Windows is using Dark mode (`AppsUseLightTheme == 0`).
 #[cfg(windows)]
 pub fn is_windows_dark_mode() -> bool {
     use winreg::enums::HKEY_CURRENT_USER;
@@ -30,7 +28,6 @@ pub fn is_windows_dark_mode() -> bool {
     true
 }
 
-/// Resolves whether the UI should render in Dark mode for the configured `ThemeMode`.
 pub fn resolve_is_dark(mode: ThemeMode) -> bool {
     match mode {
         ThemeMode::Auto => is_windows_dark_mode(),
@@ -39,7 +36,6 @@ pub fn resolve_is_dark(mode: ThemeMode) -> bool {
     }
 }
 
-/// Checks whether a `WM_SETTINGCHANGE` `LPARAM` refers to `ImmersiveColorSet` (Windows theme change).
 #[cfg(windows)]
 pub fn is_immersive_dark_setting_change(lparam: LPARAM) -> bool {
     if lparam.0 == 0 {
@@ -49,8 +45,6 @@ pub fn is_immersive_dark_setting_change(lparam: LPARAM) -> bool {
         return false;
     }
 
-    // SAFETY: Windows passes a null-terminated UTF-16 string pointer in `LPARAM` for `WM_SETTINGCHANGE`
-    // when non-zero (e.g., "ImmersiveColorSet"). We verify alignment above and bound the scan to 64 code units.
     unsafe {
         let ptr = lparam.0 as *const u16;
         let mut len = 0usize;

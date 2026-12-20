@@ -6,7 +6,6 @@ use crate::state::PlaybackStatus;
 
 const APP_ICO_BYTES: &[u8] = include_bytes!("../../assets/app.ico");
 
-/// High-level actions emitted by the system tray icon and its context menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleFlyout,
@@ -17,7 +16,6 @@ pub enum TrayAction {
     Quit,
 }
 
-/// Manages the Windows system tray icon and context menu.
 pub struct SystemTray {
     tray_icon: TrayIcon,
     show_hide_item: MenuItem,
@@ -32,8 +30,6 @@ pub struct SystemTray {
 }
 
 impl SystemTray {
-    /// Creates and registers the system tray icon with `assets/app.ico` and the
-    /// context menu (`Show/Hide Flyout`, `Show/Hide Taskbar Pill`, `Play/Pause`, `Next`, `Previous`, `Quit`).
     pub fn new() -> Result<Self> {
         let icon = load_tray_icon()?;
 
@@ -91,7 +87,6 @@ impl SystemTray {
         })
     }
 
-    /// Drains pending tray icon and context menu events.
     pub fn poll_actions(&self) -> Vec<TrayAction> {
         let mut actions = Vec::new();
 
@@ -125,7 +120,6 @@ impl SystemTray {
         actions
     }
 
-    /// Updates the `Show/Hide` menu label to reflect flyout visibility.
     pub fn set_flyout_visible(&self, visible: bool) {
         let label = if visible {
             "Hide Aura-Dock"
@@ -135,7 +129,6 @@ impl SystemTray {
         self.show_hide_item.set_text(label);
     }
 
-    /// Updates the `Show/Hide Taskbar Pill` menu label to reflect pill visibility.
     pub fn set_pill_visible(&self, visible: bool) {
         let label = if visible {
             "Hide Taskbar Pill"
@@ -145,7 +138,6 @@ impl SystemTray {
         self.toggle_pill_item.set_text(label);
     }
 
-    /// Updates the `Play/Pause` menu label to reflect the current playback state.
     pub fn set_playback_status(&self, status: PlaybackStatus) {
         let label = match status {
             PlaybackStatus::Playing | PlaybackStatus::Buffering => "Pause",
@@ -154,7 +146,6 @@ impl SystemTray {
         self.play_pause_item.set_text(label);
     }
 
-    /// Updates the tray icon hover tooltip (e.g., current track title and artist).
     pub fn set_tooltip(&self, tooltip: &str) {
         let _ = self.tray_icon.set_tooltip(Some(tooltip));
     }
@@ -165,8 +156,6 @@ fn load_tray_icon() -> Result<Icon> {
     Icon::from_rgba(rgba, width, height).context("failed to create tray icon from RGBA")
 }
 
-/// Decodes the first entry of a Windows `.ico` file (32bpp DIB or embedded PNG)
-/// into top-down RGBA8 pixels.
 pub(crate) fn decode_ico_to_rgba(ico_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     if ico_bytes.len() < 22 {
         return Err(anyhow!("ICO file too short"));
@@ -178,7 +167,6 @@ pub(crate) fn decode_ico_to_rgba(ico_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)
         return Err(anyhow!("invalid ICO header"));
     }
 
-    // First ICONDIRENTRY (bytes 6..22)
     let entry_w = if ico_bytes[6] == 0 {
         256u32
     } else {
@@ -189,18 +177,10 @@ pub(crate) fn decode_ico_to_rgba(ico_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)
     } else {
         ico_bytes[7] as u32
     };
-    let data_size = u32::from_le_bytes([
-        ico_bytes[14],
-        ico_bytes[15],
-        ico_bytes[16],
-        ico_bytes[17],
-    ]) as usize;
-    let data_offset = u32::from_le_bytes([
-        ico_bytes[18],
-        ico_bytes[19],
-        ico_bytes[20],
-        ico_bytes[21],
-    ]) as usize;
+    let data_size =
+        u32::from_le_bytes([ico_bytes[14], ico_bytes[15], ico_bytes[16], ico_bytes[17]]) as usize;
+    let data_offset =
+        u32::from_le_bytes([ico_bytes[18], ico_bytes[19], ico_bytes[20], ico_bytes[21]]) as usize;
 
     let end = data_offset
         .checked_add(data_size)
@@ -211,7 +191,6 @@ pub(crate) fn decode_ico_to_rgba(ico_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)
 
     let payload = &ico_bytes[data_offset..end];
 
-    // Check for PNG-compressed ICO entry.
     if payload.starts_with(b"\x89PNG\r\n\x1a\n") {
         let img = image::load_from_memory(payload)
             .context("failed to decode PNG-compressed ICO entry")?
@@ -220,7 +199,6 @@ pub(crate) fn decode_ico_to_rgba(ico_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)
         return Ok((img.into_raw(), w, h));
     }
 
-    // Standard DIB (BITMAPINFOHEADER = 40 bytes)
     if payload.len() < 40 {
         return Err(anyhow!("ICO DIB header too short"));
     }
@@ -246,17 +224,16 @@ pub(crate) fn decode_ico_to_rgba(ico_bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)
     let mut rgba = vec![0u8; pixel_bytes_len];
     let row_stride = (entry_w as usize) * 4;
 
-    // DIB pixels are bottom-up BGRA; convert to top-down RGBA.
     for y in 0..(entry_h as usize) {
         let src_row = (entry_h as usize - 1 - y) * row_stride;
         let dst_row = y * row_stride;
         for x in 0..(entry_w as usize) {
             let s = src_row + x * 4;
             let d = dst_row + x * 4;
-            rgba[d] = src[s + 2];     // R
-            rgba[d + 1] = src[s + 1]; // G
-            rgba[d + 2] = src[s];     // B
-            rgba[d + 3] = src[s + 3]; // A
+            rgba[d] = src[s + 2];
+            rgba[d + 1] = src[s + 1];
+            rgba[d + 2] = src[s];
+            rgba[d + 3] = src[s + 3];
         }
     }
 
@@ -281,17 +258,17 @@ mod tests {
         payload[14..16].copy_from_slice(&32u16.to_le_bytes());
 
         let mut ico = Vec::new();
-        ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
-        ico.extend_from_slice(&1u16.to_le_bytes()); // type = icon
-        ico.extend_from_slice(&1u16.to_le_bytes()); // count
-        ico.push(1); // width
-        ico.push(1); // height
-        ico.push(0); // color count
-        ico.push(0); // reserved
-        ico.extend_from_slice(&1u16.to_le_bytes()); // planes
-        ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
-        ico.extend_from_slice(&(payload.len() as u32).to_le_bytes()); // data size
-        ico.extend_from_slice(&22u32.to_le_bytes()); // data offset
+        ico.extend_from_slice(&0u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.push(1);
+        ico.push(1);
+        ico.push(0);
+        ico.push(0);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
         assert_eq!(ico.len(), 22);
         ico.extend_from_slice(&payload);
         ico

@@ -10,12 +10,8 @@ pub const FLYOUT_LOGICAL_HEIGHT: f32 = 580.0;
 const MARGIN_LOGICAL: f32 = 12.0;
 pub const CLICK_DEBOUNCE_MS: u64 = 150;
 
-/// Single-instance wake message name shared across Aura-Dock windows.
 pub const WAKE_MESSAGE_NAME: &str = "AuraDock_Wake";
 
-/// Pure helper checking whether enough time has passed since hiding to reopen the flyout.
-/// Prevents a click on the tray icon or taskbar pill from triggering `WA_INACTIVE` hide
-/// followed immediately by a reopen on the same click.
 pub fn should_reopen_after_hide(last_hidden_at: Option<Instant>, now: Instant) -> bool {
     match last_hidden_at {
         Some(t) => now.saturating_duration_since(t) >= Duration::from_millis(CLICK_DEBOUNCE_MS),
@@ -23,7 +19,6 @@ pub fn should_reopen_after_hide(last_hidden_at: Option<Instant>, now: Instant) -
     }
 }
 
-/// Shared state between the Win32 WndProc hook and the Slint UI controller.
 #[derive(Debug, Default)]
 pub struct FlyoutSharedState {
     pub is_visible: bool,
@@ -53,26 +48,23 @@ mod win32 {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, GetCursorPos, GetWindowLongPtrW, RegisterWindowMessageW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
-        GWLP_WNDPROC, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_SETTINGCHANGE, WNDPROC,
-        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC,
+        GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
+        WM_SETTINGCHANGE, WNDPROC, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
+        WS_THICKFRAME,
     };
 
     use crate::ui::theme;
 
-    /// Action returned by a per-HWND message hook callback.
     pub enum HookResult {
-        /// Forward the message to the previous WndProc.
         PassThrough,
-        /// Consume the message and return this `LRESULT` directly.
+
         Return(LRESULT),
     }
 
-    /// Callback invoked for every message received by a hooked Win32 window.
     pub type WindowHookCallback = Arc<dyn Fn(u32, WPARAM, LPARAM) -> HookResult + Send + Sync>;
 
-    /// Per-HWND subclass state stored in the thread-safe global registry.
     pub struct WindowHookState {
         pub prev_wndproc: isize,
         pub callback: WindowHookCallback,
@@ -88,12 +80,11 @@ mod win32 {
         lparam: LPARAM,
     ) -> LRESULT {
         let key = hwnd.0 as isize;
-        // Clone the Arc and copy prev_wndproc, then drop the registry lock BEFORE invoking
-        // the callback or CallWindowProcW to avoid deadlocks on re-entrant messages.
-        let entry = HOOK_REGISTRY
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&key).map(|s| (s.prev_wndproc, Arc::clone(&s.callback))));
+
+        let entry = HOOK_REGISTRY.lock().ok().and_then(|map| {
+            map.get(&key)
+                .map(|s| (s.prev_wndproc, Arc::clone(&s.callback)))
+        });
 
         if let Some((prev_wndproc, callback)) = entry {
             if let HookResult::Return(res) = callback(msg, wparam, lparam) {
@@ -106,9 +97,6 @@ mod win32 {
         LRESULT(0)
     }
 
-    /// Registers a per-HWND WndProc hook in the thread-safe global registry.
-    ///
-    /// Safe to call independently for multiple windows (e.g. Flyout and Taskbar Pill).
     pub fn register_window_hook(hwnd: HWND, callback: WindowHookCallback) -> bool {
         let key = hwnd.0 as isize;
         if key == 0 {
@@ -125,7 +113,6 @@ mod win32 {
             return true;
         }
 
-        // SAFETY: `hwnd` is a valid Win32 window handle owned by the calling UI thread.
         let prev_wndproc = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
         if prev_wndproc == 0 {
             return false;
@@ -140,23 +127,23 @@ mod win32 {
         );
         drop(map);
 
-        // SAFETY: Replacing GWLP_WNDPROC with our dispatch trampoline after recording `prev_wndproc`.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, shared_wndproc as *const () as isize);
         }
         true
     }
 
-    /// Restores the original WndProc for `hwnd` and removes it from the registry.
     pub fn remove_window_hook(hwnd: HWND) {
         let key = hwnd.0 as isize;
         if key == 0 {
             return;
         }
 
-        let removed = HOOK_REGISTRY.lock().ok().and_then(|mut map| map.remove(&key));
+        let removed = HOOK_REGISTRY
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&key));
         if let Some(state) = removed {
-            // SAFETY: Restoring the saved original WndProc for `hwnd`.
             unsafe {
                 let current = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
                 if current == shared_wndproc as *const () as isize {
@@ -166,14 +153,12 @@ mod win32 {
         }
     }
 
-    /// Registers/returns the single-instance `AuraDock_Wake` Win32 message ID.
     pub fn wake_message_id() -> u32 {
         let wake_wide: Vec<u16> = format!("{WAKE_MESSAGE_NAME}\0").encode_utf16().collect();
-        // SAFETY: null-terminated UTF-16 string passed to `RegisterWindowMessageW`.
+
         unsafe { RegisterWindowMessageW(PCWSTR(wake_wide.as_ptr())) }
     }
 
-    /// Win32 flyout controller wrapping the Slint window's `HWND`.
     pub struct FlyoutWindow {
         hwnd: HWND,
         slint_window: slint::WindowHandle,
@@ -187,8 +172,6 @@ mod win32 {
     }
 
     impl FlyoutWindow {
-        /// Configures `WS_POPUP | WS_EX_TOOLWINDOW`, DWM rounded corners, dark mode,
-        /// Mica/Acrylic backdrop, and installs the per-HWND `WM_ACTIVATE` / `WM_SETTINGCHANGE` hook.
         pub fn attach(
             slint_window: &slint::Window,
             is_dark: bool,
@@ -210,12 +193,9 @@ mod win32 {
                 }
             };
 
-            // SAFETY: `hwnd` is a valid Win32 window handle owned by the Slint/winit main thread.
             unsafe {
                 let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                let new_style = (style
-                    & !(WS_CAPTION.0 as isize)
-                    & !(WS_THICKFRAME.0 as isize))
+                let new_style = (style & !(WS_CAPTION.0 as isize) & !(WS_THICKFRAME.0 as isize))
                     | (WS_POPUP.0 as isize);
                 SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
 
@@ -251,7 +231,6 @@ mod win32 {
                 if msg == WM_ACTIVATE {
                     let active_state = (wparam.0 & 0xFFFF) as u32;
                     if active_state == WA_INACTIVE {
-                        // SAFETY: valid HWND on the UI thread.
                         unsafe {
                             let _ = ShowWindow(hwnd, SW_HIDE);
                         }
@@ -264,7 +243,6 @@ mod win32 {
                         }
                     }
                 } else if msg == WM_CLOSE {
-                    // SAFETY: valid HWND on the UI thread.
                     unsafe {
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
@@ -292,8 +270,6 @@ mod win32 {
 
             register_window_hook(hwnd, callback);
 
-            // Start hidden at boot
-            // SAFETY: valid HWND on the UI thread.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
@@ -307,9 +283,7 @@ mod win32 {
             Some(flyout)
         }
 
-        /// Applies DWM dark mode attribute and Mica (with Acrylic fallback) backdrop.
         pub fn apply_theme(&self, is_dark: bool) {
-            // SAFETY: `self.hwnd` is valid on the UI thread.
             unsafe {
                 let dark_val = BOOL::from(is_dark);
                 let _ = DwmSetWindowAttribute(
@@ -334,12 +308,9 @@ mod win32 {
             }
         }
 
-        /// Shows and positions the flyout directly above `anchor_rect` (e.g. the taskbar pill),
-        /// anchored at `x = anchor_rect.left`, `y = anchor_rect.top - flyout_h - margin`,
-        /// clamped to the monitor's `rcWork`.
         pub fn show_anchored_to_rect(&self, anchor_rect: Rect) {
             let anchor: RECT = anchor_rect.into();
-            // SAFETY: Win32 monitor/window calls on the main UI thread.
+
             unsafe {
                 let hmon = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
                 let mut info = MONITORINFO {
@@ -382,9 +353,7 @@ mod win32 {
             }
         }
 
-        /// Shows and positions the flyout above the taskbar near the cursor using `rcWork`.
         pub fn show_at_cursor(&self) {
-            // SAFETY: Win32 monitor/cursor/window calls on the main UI thread.
             unsafe {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
@@ -427,9 +396,7 @@ mod win32 {
             }
         }
 
-        /// Hides the flyout and records `last_hidden_at` for 150ms click-toggle debounce.
         pub fn hide(&self) {
-            // SAFETY: `self.hwnd` is valid on the UI thread.
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -440,12 +407,16 @@ mod win32 {
             }
         }
 
-        /// Toggles flyout visibility near cursor while respecting the 150ms `WA_INACTIVE` debounce.
         pub fn toggle(&self) {
             let (is_visible, can_reopen) = self
                 .shared
                 .lock()
-                .map(|g| (g.is_visible, should_reopen_after_hide(g.last_hidden_at, Instant::now())))
+                .map(|g| {
+                    (
+                        g.is_visible,
+                        should_reopen_after_hide(g.last_hidden_at, Instant::now()),
+                    )
+                })
                 .unwrap_or((false, true));
 
             if is_visible {
@@ -455,13 +426,16 @@ mod win32 {
             }
         }
 
-        /// Toggles flyout visibility anchored to `anchor_rect` (e.g. taskbar pill click),
-        /// respecting the 150ms `WA_INACTIVE` debounce so clicking the pill closes cleanly.
         pub fn toggle_anchored_to_rect(&self, anchor_rect: Rect) {
             let (is_visible, can_reopen) = self
                 .shared
                 .lock()
-                .map(|g| (g.is_visible, should_reopen_after_hide(g.last_hidden_at, Instant::now())))
+                .map(|g| {
+                    (
+                        g.is_visible,
+                        should_reopen_after_hide(g.last_hidden_at, Instant::now()),
+                    )
+                })
                 .unwrap_or((false, true));
 
             if is_visible {
@@ -526,7 +500,12 @@ impl FlyoutWindow {
         let (is_visible, can_reopen) = self
             .shared
             .lock()
-            .map(|g| (g.is_visible, should_reopen_after_hide(g.last_hidden_at, Instant::now())))
+            .map(|g| {
+                (
+                    g.is_visible,
+                    should_reopen_after_hide(g.last_hidden_at, Instant::now()),
+                )
+            })
             .unwrap_or((false, true));
 
         if is_visible {
@@ -540,7 +519,12 @@ impl FlyoutWindow {
         let (is_visible, can_reopen) = self
             .shared
             .lock()
-            .map(|g| (g.is_visible, should_reopen_after_hide(g.last_hidden_at, Instant::now())))
+            .map(|g| {
+                (
+                    g.is_visible,
+                    should_reopen_after_hide(g.last_hidden_at, Instant::now()),
+                )
+            })
             .unwrap_or((false, true));
 
         if is_visible {

@@ -1,10 +1,10 @@
 import { Theme } from "theme.slint";
 
 export component SettingsView inherits VerticalLayout {
-    in property <int> theme-mode: 0; // 0=Auto, 1=Light, 2=Dark
+    in property <int> theme-mode: 0;
     in property <bool> launch-on-startup: false;
     in property <bool> show-taskbar-pill: true;
-    in property <int> audio-quality: 1; // 0=Normal, 1=High
+    in property <int> audio-quality: 1;
     in property <bool> has-auth-cookies: false;
     in-out property <string> cookie-input: "";
     in-out property <string> cookie-feedback: "";
@@ -19,7 +19,7 @@ export component SettingsView inherits VerticalLayout {
     padding: 4px;
     spacing: 10px;
 
-    // Theme Mode
+
     Rectangle {
         height: 62px;
         border-radius: 10px;
@@ -70,7 +70,7 @@ export component SettingsView inherits VerticalLayout {
         }
     }
 
-    // Audio Quality
+
     Rectangle {
         height: 62px;
         border-radius: 10px;
@@ -120,7 +120,7 @@ export component SettingsView inherits VerticalLayout {
         }
     }
 
-    // Show Taskbar Pill Toggle
+
     Rectangle {
         height: 42px;
         border-radius: 10px;
@@ -165,7 +165,7 @@ export component SettingsView inherits VerticalLayout {
         }
     }
 
-    // Launch on Startup Toggle
+
     Rectangle {
         height: 42px;
         border-radius: 10px;
@@ -210,7 +210,7 @@ export component SettingsView inherits VerticalLayout {
         }
     }
 
-    // DPAPI Cookie Import Box
+
     Rectangle {
         vertical-stretch: 1;
         border-radius: 10px;
@@ -289,7 +289,7 @@ export component SettingsView inherits VerticalLayout {
                         enabled: root.cookie-input != "";
                         mouse-cursor: root.cookie-input != "" ? pointer : default;
                         clicked => {
-                            // Result is reported asynchronously via the controller's auth feedback.
+
                             root.save-cookies(root.cookie-input);
                         }
                     }
@@ -314,7 +314,7 @@ export component SettingsView inherits VerticalLayout {
                     clr-ta := TouchArea {
                         mouse-cursor: pointer;
                         clicked => {
-                            // Result is reported asynchronously via the controller's auth feedback.
+
                             root.clear-cookies();
                         }
                     }

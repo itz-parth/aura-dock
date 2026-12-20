@@ -7,7 +7,7 @@ export component NowPlayingView inherits VerticalLayout {
     in property <string> album: "";
     in property <image> album-art;
     in property <bool> has-album-art: false;
-    in property <int> playback-status: 0; // 0=Stopped, 1=Buffering, 2=Playing, 3=Paused
+    in property <int> playback-status: 0;
     in property <float> position-secs: 0.0;
     in property <float> duration-secs: 0.0;
     in property <float> buffered-fraction: 0.0;
@@ -16,12 +16,12 @@ export component NowPlayingView inherits VerticalLayout {
     in property <float> volume: 0.8;
     in property <bool> is-muted: false;
     in property <bool> shuffle: false;
-    in property <int> repeat-mode: 0; // 0=Off, 1=All, 2=One
+    in property <int> repeat-mode: 0;
     in property <string> quality-label: "High Quality";
     in property <string> output-device-name: "";
     in property <float> wave-phase: 0.0;
 
-    // Up Next peek
+
     in property <bool> has-up-next: false;
     in property <string> up-next-title: "";
     in property <string> up-next-artist: "";
@@ -56,14 +56,14 @@ export component NowPlayingView inherits VerticalLayout {
     spacing: 9px;
     alignment: center;
 
-    // 164x164 Rounded-Square Album Art + Subtle Aura Glow Ring + Live Quality Pill
+
     HorizontalLayout {
         alignment: center;
         Rectangle {
             width: 170px;
             height: 170px;
 
-            // Subtle Aura glow ring while Playing
+
             Rectangle {
                 width: 170px;
                 height: 170px;
@@ -103,7 +103,7 @@ export component NowPlayingView inherits VerticalLayout {
                     commands: "M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z";
                 }
 
-                // Frosted live quality pill overlaid bottom center
+
                 Rectangle {
                     x: (parent.width - self.width) / 2;
                     y: parent.height - self.height - 8px;
@@ -128,7 +128,7 @@ export component NowPlayingView inherits VerticalLayout {
         }
     }
 
-    // Track Metadata (+ Search Music CTA when Stopped with no track)
+
     VerticalLayout {
         spacing: 3px;
         Text {
@@ -181,7 +181,7 @@ export component NowPlayingView inherits VerticalLayout {
         }
     }
 
-    // Subtle Waveform Strip + 3-Layer Debounced Seek Bar
+
     VerticalLayout {
         spacing: 3px;
 
@@ -212,7 +212,7 @@ export component NowPlayingView inherits VerticalLayout {
             height: 18px;
             background: transparent;
 
-            // Layer 1: Base track
+
             Rectangle {
                 y: (parent.height - self.height) / 2;
                 width: parent.width;
@@ -221,7 +221,7 @@ export component NowPlayingView inherits VerticalLayout {
                 background: Theme.track-bg;
             }
 
-            // Layer 2: Buffered fraction
+
             Rectangle {
                 x: 0px;
                 y: (parent.height - self.height) / 2;
@@ -231,7 +231,7 @@ export component NowPlayingView inherits VerticalLayout {
                 background: Theme.track-buffered;
             }
 
-            // Layer 3: Cyan-to-purple gradient fill
+
             Rectangle {
                 x: 0px;
                 y: (parent.height - self.height) / 2;
@@ -241,7 +241,7 @@ export component NowPlayingView inherits VerticalLayout {
                 background: Theme.accent-gradient;
             }
 
-            // Glowing circular thumb
+
             Rectangle {
                 x: clamp(parent.width * root.display-fraction - self.width / 2, 0px, parent.width - self.width);
                 y: (parent.height - self.height) / 2;
@@ -277,7 +277,7 @@ export component NowPlayingView inherits VerticalLayout {
             }
         }
 
-        // Left = elapsed (or scrubbed preview), center = buffering, right = total
+
         HorizontalLayout {
             Text {
                 text: root.is-seeking ? root.seek-preview-text : root.position-text;
@@ -303,12 +303,12 @@ export component NowPlayingView inherits VerticalLayout {
         }
     }
 
-    // 7-Control Transport Row: Shuffle, Prev, -10s, Play/Pause, +10s, Next, Repeat
+
     HorizontalLayout {
         alignment: center;
         spacing: 8px;
 
-        // Shuffle
+
         Rectangle {
             width: 30px;
             height: 30px;
@@ -333,7 +333,7 @@ export component NowPlayingView inherits VerticalLayout {
             }
         }
 
-        // Previous
+
         Rectangle {
             width: 36px;
             height: 36px;
@@ -360,7 +360,7 @@ export component NowPlayingView inherits VerticalLayout {
             }
         }
 
-        // -10s
+
         Rectangle {
             width: 34px;
             height: 28px;
@@ -383,7 +383,7 @@ export component NowPlayingView inherits VerticalLayout {
             }
         }
 
-        // 50px Circular Gradient Play/Pause
+
         Rectangle {
             width: 50px;
             height: 50px;
@@ -418,7 +418,7 @@ export component NowPlayingView inherits VerticalLayout {
             }
         }
 
-        // +10s
+
         Rectangle {
             width: 34px;
             height: 28px;
@@ -441,7 +441,7 @@ export component NowPlayingView inherits VerticalLayout {
             }
         }
 
-        // Next
+
         Rectangle {
             width: 36px;
             height: 36px;
@@ -468,7 +468,7 @@ export component NowPlayingView inherits VerticalLayout {
             }
         }
 
-        // Repeat
+
         Rectangle {
             width: 30px;
             height: 30px;
@@ -496,12 +496,12 @@ export component NowPlayingView inherits VerticalLayout {
         }
     }
 
-    // Volume & Output Row
+
     HorizontalLayout {
         spacing: 8px;
         height: 28px;
 
-        // Mute button (3-tier vector icon)
+
         Rectangle {
             width: 26px;
             height: 26px;
@@ -530,7 +530,7 @@ export component NowPlayingView inherits VerticalLayout {
             }
         }
 
-        // Gradient volume slider with mouse-wheel support (dims when muted, visibly updates on drag)
+
         vol-track := Rectangle {
             horizontal-stretch: 1;
             height: 28px;
@@ -584,7 +584,7 @@ export component NowPlayingView inherits VerticalLayout {
             }
         }
 
-        // Frosted WASAPI device pill
+
         Rectangle {
             max-width: 145px;
             height: 22px;
@@ -611,7 +611,7 @@ export component NowPlayingView inherits VerticalLayout {
         }
     }
 
-    // Up Next Peek Card
+
     if root.has-up-next: Rectangle {
         height: 44px;
         border-radius: 8px;

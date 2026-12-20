@@ -14,7 +14,7 @@ export component MainWindow inherits Window {
     no-frame: true;
     background: transparent;
 
-    // Theme binding
+
     in property <bool> is-dark: true;
     init => {
         Theme.is-dark = root.is-dark;
@@ -23,20 +23,20 @@ export component MainWindow inherits Window {
         Theme.is-dark = root.is-dark;
     }
 
-    // Active tab: 0=NowPlaying, 1=Search, 2=Queue, 3=Settings
+
     in-out property <int> active-tab: 0;
     in-out property <string> search-query-text: "";
     in property <string> error-banner: "";
     in property <string> status-subtitle: "YouTube Music • Streaming";
 
-    // Now Playing properties
+
     in property <bool> has-current-track: false;
     in property <string> track-title: "Nothing Playing";
     in property <string> track-artist: "Select a track from Search";
     in property <string> track-album: "";
     in property <image> album-art;
     in property <bool> has-album-art: false;
-    in property <int> playback-status: 0; // 0=Stopped, 1=Buffering, 2=Playing, 3=Paused
+    in property <int> playback-status: 0;
     in property <float> position-secs: 0.0;
     in property <float> duration-secs: 0.0;
     in property <float> buffered-fraction: 0.0;
@@ -49,18 +49,18 @@ export component MainWindow inherits Window {
     in property <float> wave-phase: 0.0;
     in property <string> quality-label: "High Quality";
 
-    // Output telemetry
+
     in property <string> output-device-name: "";
     in property <string> sample-rate-text: "";
 
-    // Up Next peek
+
     in property <bool> has-up-next: false;
     in property <string> up-next-title: "";
     in property <string> up-next-artist: "";
     in property <image> up-next-art;
     in property <bool> has-up-next-art: false;
 
-    // Search & Queue properties
+
     in property <int> search-mode: 0;
     in property <[TrackItem]> search-results: [];
     in property <[PlaylistItem]> playlist-results: [];
@@ -68,7 +68,7 @@ export component MainWindow inherits Window {
     in property <[TrackItem]> queue: [];
     in property <int> queue-index: 0;
 
-    // Settings properties
+
     in property <int> theme-mode: 0;
     in property <bool> launch-on-startup: false;
     in property <bool> show-taskbar-pill: true;
@@ -76,7 +76,7 @@ export component MainWindow inherits Window {
     in property <bool> has-auth-cookies: false;
     in property <string> auth-feedback: "";
 
-    // Callbacks
+
     callback hide-flyout();
     callback toggle-play-pause();
     callback next-clicked();
@@ -152,12 +152,12 @@ export component MainWindow inherits Window {
                 padding: 12px;
                 spacing: 8px;
 
-                // Top Header: Glowing Aura-Dock mark + status + single Hide-to-tray button
+
                 HorizontalLayout {
                     height: 36px;
                     spacing: 8px;
 
-                    // Glowing Aura-Dock waveform mark
+
                     Rectangle {
                         width: 28px;
                         height: 28px;
@@ -214,7 +214,7 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // Single Hide-to-tray close button (hides flyout, never exits)
+
                     Rectangle {
                         width: 28px;
                         height: 28px;
@@ -240,7 +240,7 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Tab Bar with Cyan-to-Purple Gradient Active Indicator
+
                 HorizontalLayout {
                     height: 32px;
                     spacing: 4px;
@@ -280,7 +280,7 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Dismissible Error Banner
+
                 if root.error-banner != "": Rectangle {
                     height: 28px;
                     border-radius: 8px;
@@ -319,7 +319,7 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Active View
+
                 if root.active-tab == 0: NowPlayingView {
                     vertical-stretch: 1;
                     has-current-track: root.has-current-track;
@@ -378,7 +378,7 @@ export component MainWindow inherits Window {
                     enqueue-track(idx) => { root.enqueue-search-track(idx); }
                     open-playlist(id) => {
                         root.open-playlist(id);
-                        // Playlist tracks are populated into search-results, which the Search tab renders.
+
                         root.active-tab = 1;
                     }
                 }
@@ -410,7 +410,7 @@ export component MainWindow inherits Window {
                     clear-cookies => { root.clear-cookies(); }
                 }
 
-                // Persistent Mini-Player Footer on Search / Queue / Settings tabs
+
                 if root.active-tab != 0 && root.has-current-track: Rectangle {
                     height: 54px;
                     border-radius: 10px;
@@ -426,7 +426,7 @@ export component MainWindow inherits Window {
                             padding-right: 8px;
                             spacing: 8px;
 
-                            // Clickable track info area -> switches to Now Playing
+
                             Rectangle {
                                 horizontal-stretch: 1;
                                 background: transparent;
@@ -498,7 +498,7 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            // Mini Play/Pause
+
                             Rectangle {
                                 width: 28px;
                                 height: 28px;
@@ -533,7 +533,7 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            // Mini Next
+
                             Rectangle {
                                 width: 26px;
                                 height: 26px;
@@ -559,7 +559,7 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        // Slim cyan-to-purple progress line at bottom of mini-player
+
                         Rectangle {
                             height: 2.5px;
                             width: 100%;

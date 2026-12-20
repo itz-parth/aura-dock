@@ -2,19 +2,17 @@ use std::sync::{Arc, Mutex};
 
 use tracing::{debug, warn};
 
-/// Logical default width of the taskbar pill widget in DIPs.
 pub const PILL_LOGICAL_WIDTH: f32 = 300.0;
-/// Minimum logical width when clamped against a left-aligned Start button or narrow taskbar.
+
 pub const PILL_MIN_LOGICAL_WIDTH: f32 = 140.0;
-/// Minimum and maximum logical height of the taskbar pill widget.
+
 pub const PILL_MIN_LOGICAL_HEIGHT: f32 = 38.0;
 pub const PILL_MAX_LOGICAL_HEIGHT: f32 = 44.0;
-/// Horizontal/vertical margin in logical pixels inside the taskbar.
+
 const PILL_MARGIN_LOGICAL: f32 = 8.0;
-/// Gap preserved between the pill's right edge and a left-aligned Start button.
+
 const START_GAP_LOGICAL: f32 = 8.0;
 
-/// Platform-independent integer rectangle matching Win32 `RECT`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub left: i32,
@@ -42,18 +40,7 @@ impl Rect {
     }
 }
 
-/// Computes the physical screen rectangle for the left-side taskbar pill widget.
-///
-/// - Anchored at `x = taskbar_rect.left + scale(8)`
-/// - Vertically centered inside `taskbar_rect`
-/// - `height = (taskbar_height - scale(8)).clamp(scale(38), scale(44))` (never exceeding `taskbar_height`)
-/// - `width` targets `scale(300)` logical px, clamped so it never overlaps `start_btn_left`
-///   (if known) or extends past the right edge of `taskbar_rect`.
-pub fn compute_pill_rect(
-    taskbar_rect: Rect,
-    dpi_scale: f32,
-    start_btn_left: Option<i32>,
-) -> Rect {
+pub fn compute_pill_rect(taskbar_rect: Rect, dpi_scale: f32, start_btn_left: Option<i32>) -> Rect {
     let scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
         dpi_scale
     } else {
@@ -80,11 +67,9 @@ pub fn compute_pill_rect(
     let min_w = s(PILL_MIN_LOGICAL_WIDTH);
     let gap = s(START_GAP_LOGICAL);
 
-    // Available width inside taskbar bounds
     let max_w_taskbar = (tb_w - margin * 2).max(0);
     let mut width = desired_w.min(max_w_taskbar);
 
-    // Clamp so pill never overlaps a left-aligned Start button
     if let Some(start_left) = start_btn_left {
         let max_w_start = (start_left - gap - x).max(0);
         if max_w_start < width {
@@ -92,23 +77,30 @@ pub fn compute_pill_rect(
         }
     }
 
-    // Only enforce minimum width when space actually permits (avoid overflowing narrow bounds).
-    if width < min_w && max_w_taskbar >= min_w && start_btn_left.map(|sl| sl - gap - x >= min_w).unwrap_or(true) {
+    if width < min_w
+        && max_w_taskbar >= min_w
+        && start_btn_left
+            .map(|sl| sl - gap - x >= min_w)
+            .unwrap_or(true)
+    {
         width = min_w;
     }
 
     Rect::new(x, y, x + width, y + height)
 }
 
-/// Returns `true` if `taskbar_rect` overlaps `monitor_rect` by at least `min_overlap_px`
-/// on both axes. Used to detect when a Windows auto-hide taskbar slides off-screen.
-pub fn taskbar_intersects_monitor(taskbar_rect: Rect, monitor_rect: Rect, min_overlap_px: i32) -> bool {
-    let overlap_x = taskbar_rect.right.min(monitor_rect.right) - taskbar_rect.left.max(monitor_rect.left);
-    let overlap_y = taskbar_rect.bottom.min(monitor_rect.bottom) - taskbar_rect.top.max(monitor_rect.top);
+pub fn taskbar_intersects_monitor(
+    taskbar_rect: Rect,
+    monitor_rect: Rect,
+    min_overlap_px: i32,
+) -> bool {
+    let overlap_x =
+        taskbar_rect.right.min(monitor_rect.right) - taskbar_rect.left.max(monitor_rect.left);
+    let overlap_y =
+        taskbar_rect.bottom.min(monitor_rect.bottom) - taskbar_rect.top.max(monitor_rect.top);
     overlap_x >= min_overlap_px && overlap_y >= min_overlap_px
 }
 
-/// Shared flags between the Win32 WndProc hook for the taskbar pill and the Slint UI controller.
 #[derive(Debug, Default)]
 pub struct PillSharedState {
     pub theme_dirty: bool,
@@ -139,13 +131,15 @@ mod win32 {
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowExW, FindWindowW, GetDesktopWindow, GetForegroundWindow, GetShellWindow,
         GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOPMOST,
-        MA_NOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-        SW_SHOWNOACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_SETTINGCHANGE,
-        WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+        SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOPMOST, MA_NOACTIVATE,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_SETTINGCHANGE, WS_CAPTION,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
     };
 
-    use crate::ui::flyout::{register_window_hook, remove_window_hook, HookResult, WindowHookCallback};
+    use crate::ui::flyout::{
+        register_window_hook, remove_window_hook, HookResult, WindowHookCallback,
+    };
     use crate::ui::theme;
 
     impl From<RECT> for Rect {
@@ -174,16 +168,15 @@ mod win32 {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// Queries the primary Windows 11 taskbar (`Shell_TrayWnd`) rectangle and DPI scale.
     fn query_taskbar_rect_and_dpi() -> Option<(HWND, Rect, f32)> {
         let class_name = wide_null("Shell_TrayWnd");
-        // SAFETY: `class_name` is null-terminated UTF-16.
+
         let tray = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()).ok()? };
         if tray.0.is_null() {
             return None;
         }
         let mut rect = RECT::default();
-        // SAFETY: valid HWND returned by `FindWindowW`.
+
         unsafe {
             GetWindowRect(tray, &mut rect).ok()?;
         }
@@ -192,19 +185,23 @@ mod win32 {
         Some((tray, rect.into(), scale))
     }
 
-    /// Best-effort lookup of the Start button's left edge on `Shell_TrayWnd` so the pill
-    /// never overlaps a left-aligned Windows 11 taskbar.
     fn query_start_button_left(tray: HWND) -> Option<i32> {
         let start_class = wide_null("Start");
-        // SAFETY: `tray` is valid and `start_class` is null-terminated UTF-16.
+
         unsafe {
-            let start = FindWindowExW(tray, HWND::default(), PCWSTR(start_class.as_ptr()), PCWSTR::null()).ok()?;
+            let start = FindWindowExW(
+                tray,
+                HWND::default(),
+                PCWSTR(start_class.as_ptr()),
+                PCWSTR::null(),
+            )
+            .ok()?;
             if start.0.is_null() {
                 return None;
             }
             let mut rc = RECT::default();
             GetWindowRect(start, &mut rc).ok()?;
-            // Ignore zero-sized hidden dummy Start windows
+
             if rc.right <= rc.left {
                 return None;
             }
@@ -212,11 +209,9 @@ mod win32 {
         }
     }
 
-    /// Returns `true` when `Shell_TrayWnd` is visible and overlaps the primary monitor
-    /// (returns `false` when an auto-hide taskbar has slid off-screen).
     fn is_taskbar_on_screen() -> bool {
         let class_name = wide_null("Shell_TrayWnd");
-        // SAFETY: Win32 read-only window/monitor queries on the UI thread.
+
         unsafe {
             let Ok(tray) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) else {
                 return false;
@@ -240,9 +235,7 @@ mod win32 {
         }
     }
 
-    /// Returns `true` if a fullscreen application is currently active on the primary monitor.
     pub fn is_fullscreen_active() -> bool {
-        // SAFETY: Win32 shell/window queries on the UI thread.
         unsafe {
             if let Ok(state) = SHQueryUserNotificationState() {
                 if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
@@ -265,8 +258,6 @@ mod win32 {
                 }
             }
 
-            // Ignore normal titled/maximized windows (e.g. browsers, IDEs) — only borderless
-            // windows covering the full monitor count as true fullscreen.
             let fg_style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
             if (fg_style & WS_CAPTION.0) == WS_CAPTION.0 {
                 return false;
@@ -294,10 +285,6 @@ mod win32 {
         }
     }
 
-    /// Win32 taskbar pill controller wrapping the Slint `TaskbarPill` window's `HWND`.
-    ///
-    /// Uses `WS_POPUP` + `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` and returns `MA_NOACTIVATE`
-    /// from `WM_MOUSEACTIVATE` so clicking inline controls never steals focus.
     pub struct PillWindow {
         hwnd: HWND,
         slint_window: slint::WindowHandle,
@@ -312,9 +299,6 @@ mod win32 {
     }
 
     impl PillWindow {
-        /// Configures `WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, rounded corners,
-        /// theme-matched backdrop, and registers the per-HWND hook for `WM_SETTINGCHANGE`,
-        /// `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `WM_MOUSEACTIVATE`.
         pub fn attach(
             slint_window: &slint::Window,
             is_dark: bool,
@@ -336,12 +320,9 @@ mod win32 {
                 }
             };
 
-            // SAFETY: `hwnd` is a valid Win32 window handle owned by the Slint/winit main thread.
             unsafe {
                 let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                let new_style = (style
-                    & !(WS_CAPTION.0 as isize)
-                    & !(WS_THICKFRAME.0 as isize))
+                let new_style = (style & !(WS_CAPTION.0 as isize) & !(WS_THICKFRAME.0 as isize))
                     | (WS_POPUP.0 as isize);
                 SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
 
@@ -382,7 +363,6 @@ mod win32 {
                                 guard.theme_dirty = true;
                             }
                         } else {
-                            // Taskbar settings / work-area changes can shift Shell_TrayWnd
                             if let Ok(mut guard) = shared_cb.lock() {
                                 guard.layout_dirty = true;
                             }
@@ -411,9 +391,7 @@ mod win32 {
             Some(pill)
         }
 
-        /// Applies DWM dark mode frame attribute and theme-matched acrylic backdrop.
         pub fn apply_theme(&self, is_dark: bool) {
-            // SAFETY: `self.hwnd` is valid on the UI thread.
             unsafe {
                 let dark_val = BOOL::from(is_dark);
                 let _ = DwmSetWindowAttribute(
@@ -434,8 +412,6 @@ mod win32 {
             }
         }
 
-        /// Re-queries `Shell_TrayWnd`, Start button bounds, and monitor DPI,
-        /// then repositions the pill if its computed rect changed.
         pub fn reanchor(&self) -> bool {
             let Some((tray, tb_rect, dpi_scale)) = query_taskbar_rect_and_dpi() else {
                 return false;
@@ -462,7 +438,6 @@ mod win32 {
                 .unwrap_or(true);
 
             if changed {
-                // SAFETY: `self.hwnd` is valid on the UI thread; keep topmost without stealing focus.
                 unsafe {
                     let _ = SetWindowPos(
                         self.hwnd,
@@ -481,10 +456,9 @@ mod win32 {
             changed
         }
 
-        /// Raises the pill above `Shell_TrayWnd` only if the taskbar moved ahead of it in z-order.
         pub fn ensure_above_taskbar(&self) {
             let class_name = wide_null("Shell_TrayWnd");
-            // SAFETY: valid HWNDs on the UI thread; read-only z-order walk bounded by a small cap.
+
             unsafe {
                 let Ok(tray) = FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) else {
                     return;
@@ -521,10 +495,9 @@ mod win32 {
             }
         }
 
-        /// Shows the pill without activating it (`SW_SHOWNOACTIVATE`) and keeps it topmost.
         pub fn show(&self) {
             self.reanchor();
-            // SAFETY: valid HWND on the UI thread.
+
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetWindowPos(
@@ -543,9 +516,7 @@ mod win32 {
             }
         }
 
-        /// Hides the pill window.
         pub fn hide(&self) {
-            // SAFETY: valid HWND on the UI thread.
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -554,7 +525,6 @@ mod win32 {
             }
         }
 
-        /// Updates pill visibility based on user preference (`enabled`) and fullscreen state.
         pub fn sync_visibility(&self, enabled: bool) {
             if !enabled {
                 if self.is_visible() {
@@ -594,12 +564,14 @@ mod win32 {
             }
         }
 
-        /// Returns the current screen rect of the pill for anchoring the flyout above it.
         pub fn pill_rect(&self) -> Option<Rect> {
             let mut rc = RECT::default();
-            // SAFETY: `self.hwnd` is valid on the UI thread.
+
             unsafe {
-                if GetWindowRect(self.hwnd, &mut rc).is_ok() && rc.right > rc.left && rc.bottom > rc.top {
+                if GetWindowRect(self.hwnd, &mut rc).is_ok()
+                    && rc.right > rc.left
+                    && rc.bottom > rc.top
+                {
                     return Some(rc.into());
                 }
             }
@@ -671,22 +643,22 @@ mod tests {
 
     #[test]
     fn compute_pill_rect_standard_1080p_centered_taskbar() {
-        let taskbar = Rect::new(0, 1032, 1920, 1080); // 48px tall
+        let taskbar = Rect::new(0, 1032, 1920, 1080);
         let rc = compute_pill_rect(taskbar, 1.0, Some(780));
         assert_eq!(rc.left, 8);
         assert_eq!(rc.width(), 300);
-        assert_eq!(rc.height(), 40); // (48 - 8).clamp(38, 44) = 40
+        assert_eq!(rc.height(), 40);
         assert_eq!(rc.top, 1032 + (48 - 40) / 2);
         assert_eq!(rc.bottom, rc.top + 40);
     }
 
     #[test]
     fn compute_pill_rect_150_percent_dpi_scaling() {
-        let taskbar = Rect::new(0, 2088, 3840, 2160); // 72px tall @ 150% (48 logical)
+        let taskbar = Rect::new(0, 2088, 3840, 2160);
         let rc = compute_pill_rect(taskbar, 1.5, Some(1560));
-        assert_eq!(rc.left, 12); // round(8 * 1.5)
-        assert_eq!(rc.width(), 450); // round(300 * 1.5)
-        assert_eq!(rc.height(), 60); // (72 - 12).clamp(57, 66) = 60
+        assert_eq!(rc.left, 12);
+        assert_eq!(rc.width(), 450);
+        assert_eq!(rc.height(), 60);
         assert_eq!(rc.top, 2088 + (72 - 60) / 2);
     }
 
@@ -696,7 +668,7 @@ mod tests {
         let start_left = 200;
         let rc = compute_pill_rect(taskbar, 1.0, Some(start_left));
         assert_eq!(rc.left, 8);
-        // right edge must leave an 8px gap before Start button
+
         assert_eq!(rc.right, start_left - 8);
         assert_eq!(rc.width(), 184);
         assert_eq!(rc.height(), 40);
@@ -707,14 +679,14 @@ mod tests {
         let taskbar = Rect::new(0, 1032, 220, 1080);
         let rc = compute_pill_rect(taskbar, 1.0, None);
         assert_eq!(rc.left, 8);
-        assert_eq!(rc.right, 212); // 220 - 8
+        assert_eq!(rc.right, 212);
         assert_eq!(rc.width(), 204);
         assert_eq!(rc.height(), 40);
     }
 
     #[test]
     fn compute_pill_rect_height_clamped_to_taskbar_height() {
-        let taskbar = Rect::new(0, 1044, 1920, 1080); // 36px tall (shorter than 38px min)
+        let taskbar = Rect::new(0, 1044, 1920, 1080);
         let rc = compute_pill_rect(taskbar, 1.0, None);
         assert_eq!(rc.height(), 36);
         assert_eq!(rc.top, 1044);
@@ -724,11 +696,23 @@ mod tests {
     #[test]
     fn taskbar_intersects_monitor_detects_auto_hide_offscreen() {
         let mon = Rect::new(0, 0, 1920, 1080);
-        // Normal docked taskbar
-        assert!(taskbar_intersects_monitor(Rect::new(0, 1032, 1920, 1080), mon, 4));
-        // Auto-hide taskbar slid off bottom edge leaving 2px sliver
-        assert!(!taskbar_intersects_monitor(Rect::new(0, 1078, 1920, 1126), mon, 4));
-        // Completely off-screen
-        assert!(!taskbar_intersects_monitor(Rect::new(0, 1080, 1920, 1128), mon, 4));
+
+        assert!(taskbar_intersects_monitor(
+            Rect::new(0, 1032, 1920, 1080),
+            mon,
+            4
+        ));
+
+        assert!(!taskbar_intersects_monitor(
+            Rect::new(0, 1078, 1920, 1126),
+            mon,
+            4
+        ));
+
+        assert!(!taskbar_intersects_monitor(
+            Rect::new(0, 1080, 1920, 1128),
+            mon,
+            4
+        ));
     }
 }

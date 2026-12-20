@@ -16,7 +16,6 @@ const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
 const RUN_VALUE_NAME: &str = "YtmWidget";
 
-/// Returns `%APPDATA%\ytm-widget`, creating it if necessary.
 pub fn config_dir() -> Result<PathBuf> {
     let base = BaseDirs::new().context("Failed to resolve Windows user directories")?;
     let dir = base.config_dir().join(APP_FOLDER);
@@ -27,7 +26,6 @@ pub fn config_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Returns `%LOCALAPPDATA%\ytm-widget\logs`, creating it if necessary.
 pub fn logs_dir() -> Result<PathBuf> {
     let base = BaseDirs::new().context("Failed to resolve Windows local data directory")?;
     let dir = base.data_local_dir().join(APP_FOLDER).join("logs");
@@ -38,7 +36,6 @@ pub fn logs_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Loads `config.toml` from `%APPDATA%\ytm-widget\config.toml`, returning defaults if missing or invalid.
 pub fn load_config() -> AppConfig {
     let Ok(dir) = config_dir() else {
         return AppConfig::default();
@@ -56,7 +53,6 @@ pub fn load_config() -> AppConfig {
     cfg
 }
 
-/// Persists `AppConfig` to `%APPDATA%\ytm-widget\config.toml`.
 pub fn save_config(config: &AppConfig) -> Result<()> {
     let dir = config_dir()?;
     let path = dir.join(CONFIG_FILE);
@@ -67,29 +63,25 @@ pub fn save_config(config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-/// Returns `true` if encrypted auth cookies (`auth.bin`) are present on disk.
 pub fn has_auth_cookies() -> bool {
     config_dir()
         .map(|dir| dir.join(AUTH_FILE).exists())
         .unwrap_or(false)
 }
 
-/// Removes `auth.bin` if present.
 pub fn clear_auth_cookies() -> Result<()> {
     let path = config_dir()?.join(AUTH_FILE);
     if path.exists() {
-        fs::remove_file(&path)
-            .with_context(|| format!("Failed to remove {}", path.display()))?;
+        fs::remove_file(&path).with_context(|| format!("Failed to remove {}", path.display()))?;
     }
     Ok(())
 }
 
-/// Encrypts `cookies` using Windows DPAPI (`CryptProtectData`) and writes it to `auth.bin`.
 #[cfg(windows)]
 pub fn save_auth_cookies(cookies: &str) -> Result<()> {
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
-        CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB, CryptProtectData,
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
     let trimmed = cookies.trim();
@@ -104,7 +96,6 @@ pub fn save_auth_cookies(cookies: &str) -> Result<()> {
     };
     let mut out_blob = CRYPT_INTEGER_BLOB::default();
 
-    // SAFETY: `in_blob` points to `input_bytes` for the duration of the call; `out_blob` is freed via `LocalFree`.
     unsafe {
         CryptProtectData(
             &in_blob,
@@ -142,12 +133,11 @@ pub fn save_auth_cookies(_cookies: &str) -> Result<()> {
     anyhow::bail!("DPAPI cookie encryption is only supported on Windows")
 }
 
-/// Reads `auth.bin` and decrypts it using Windows DPAPI (`CryptUnprotectData`).
 #[cfg(windows)]
 pub fn load_auth_cookies() -> Result<Option<String>> {
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
-        CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB, CryptUnprotectData,
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
     let path = config_dir()?.join(AUTH_FILE);
@@ -155,8 +145,8 @@ pub fn load_auth_cookies() -> Result<Option<String>> {
         return Ok(None);
     }
 
-    let mut encrypted = fs::read(&path)
-        .with_context(|| format!("Failed to read {}", path.display()))?;
+    let mut encrypted =
+        fs::read(&path).with_context(|| format!("Failed to read {}", path.display()))?;
     if encrypted.is_empty() {
         return Ok(None);
     }
@@ -167,7 +157,6 @@ pub fn load_auth_cookies() -> Result<Option<String>> {
     };
     let mut out_blob = CRYPT_INTEGER_BLOB::default();
 
-    // SAFETY: `in_blob` points to `encrypted` for the duration of the call; `out_blob` is freed via `LocalFree`.
     let decrypted = unsafe {
         CryptUnprotectData(
             &in_blob,
@@ -202,11 +191,10 @@ pub fn load_auth_cookies() -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Toggles `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YtmWidget` pointing to the current executable.
 #[cfg(windows)]
 pub fn set_launch_on_startup(enabled: bool) -> Result<()> {
-    use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (run_key, _) = hkcu
@@ -223,7 +211,9 @@ pub fn set_launch_on_startup(enabled: bool) -> Result<()> {
         match run_key.delete_value(RUN_VALUE_NAME) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err).context("Failed to delete YtmWidget startup registry value"),
+            Err(err) => {
+                return Err(err).context("Failed to delete YtmWidget startup registry value")
+            }
         }
     }
     Ok(())
@@ -234,11 +224,10 @@ pub fn set_launch_on_startup(_enabled: bool) -> Result<()> {
     Ok(())
 }
 
-/// Checks whether `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YtmWidget` is currently set.
 #[cfg(windows)]
 pub fn is_launch_on_startup_enabled() -> bool {
-    use winreg::RegKey;
     use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     hkcu.open_subkey(RUN_SUBKEY)

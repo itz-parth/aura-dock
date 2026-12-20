@@ -12,7 +12,6 @@ use ytmapi_rs::YtMusic;
 
 use crate::state::{PlaylistSummary, TrackMetadata};
 
-/// Hard cap on search results to keep memory usage bounded.
 pub const MAX_SEARCH_RESULTS: usize = 25;
 
 enum YtSession {
@@ -20,45 +19,25 @@ enum YtSession {
     Authenticated(YtMusic<BrowserToken>),
 }
 
-/// Wrapper around `ytmapi-rs` supporting unauthenticated browsing and optional
-/// DPAPI-decrypted cookie authentication.
 pub struct YtMusicClient {
     session: YtSession,
 }
 
 impl YtMusicClient {
-    /// Initializes a `YtMusicClient`, using `cookies` if provided and non-empty,
-    /// or falling back to an unauthenticated session.
     pub async fn new(cookies: Option<&str>) -> Result<Self> {
         let session = Self::build_session(cookies).await?;
         Ok(Self { session })
     }
 
-    /// Initializes an unauthenticated `YtMusicClient`.
     pub async fn new_unauthenticated() -> Result<Self> {
         Self::new(None).await
     }
 
-    /// Reconfigures authentication using an optional DPAPI-decrypted cookie string.
-    #[allow(dead_code)]
-    pub async fn set_cookies(&mut self, cookies: Option<&str>) -> Result<()> {
-        self.session = Self::build_session(cookies).await?;
-        Ok(())
-    }
-
-    /// Returns `true` if the client is currently using cookie authentication.
-    #[allow(dead_code)]
-    pub fn is_authenticated(&self) -> bool {
-        matches!(self.session, YtSession::Authenticated(_))
-    }
-
     async fn build_session(cookies: Option<&str>) -> Result<YtSession> {
         if let Some(raw) = cookies.map(str::trim).filter(|s| !s.is_empty()) {
-            // Cookies were explicitly supplied: surface invalid/expired credentials to the
-            // caller instead of silently reporting a successful (unauthenticated) session.
-            let yt = YtMusic::from_cookie(raw)
-                .await
-                .map_err(|err| anyhow::anyhow!("Invalid or expired YouTube Music cookies: {err}"))?;
+            let yt = YtMusic::from_cookie(raw).await.map_err(|err| {
+                anyhow::anyhow!("Invalid or expired YouTube Music cookies: {err}")
+            })?;
             debug!("Initialized authenticated YtMusicClient");
             return Ok(YtSession::Authenticated(yt));
         }
@@ -70,7 +49,6 @@ impl YtMusicClient {
         Ok(YtSession::Unauthenticated(yt))
     }
 
-    /// Searches YouTube Music songs for `query`, capped at `MAX_SEARCH_RESULTS` (25).
     pub async fn search(&self, query: &str) -> Result<Vec<TrackMetadata>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -99,7 +77,6 @@ impl YtMusicClient {
         Ok(tracks)
     }
 
-    /// Fetches tracks from a YouTube Music playlist by `playlist_id`.
     pub async fn get_playlist(&self, playlist_id: &str) -> Result<Vec<TrackMetadata>> {
         let pid = PlaylistID::from_raw(playlist_id);
         let playlist = match &self.session {
@@ -152,8 +129,6 @@ impl YtMusicClient {
         Ok(tracks)
     }
 
-    /// Searches YouTube Music playlists for `query`, capped at `MAX_SEARCH_RESULTS` (25).
-    /// Searches YouTube Music playlists for `query`, capped at `MAX_SEARCH_RESULTS` (25).
     pub async fn search_playlists(&self, query: &str) -> Result<Vec<PlaylistSummary>> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
@@ -192,7 +167,6 @@ impl YtMusicClient {
         Ok(playlists)
     }
 
-    /// Fetches YouTube Music "Up Next" / Radio tracks seeded by `video_id`.
     pub async fn get_watch_playlist(&self, video_id: &str) -> Result<Vec<TrackMetadata>> {
         let vid = VideoID::from_raw(video_id);
         let query = GetWatchPlaylistQuery::new_from_video_id(vid);
@@ -219,7 +193,6 @@ impl YtMusicClient {
     }
 }
 
-/// Picks the highest-resolution thumbnail URL from a `ytmapi-rs` thumbnail slice.
 fn select_best_thumbnail(thumbnails: &[ytmapi_rs::common::Thumbnail]) -> String {
     thumbnails
         .iter()
@@ -228,14 +201,12 @@ fn select_best_thumbnail(thumbnails: &[ytmapi_rs::common::Thumbnail]) -> String 
         .unwrap_or_default()
 }
 
-/// Parses `"25 songs"` or `"1,200 tracks"` into an optional track count.
 fn parse_track_count(raw: &str) -> Option<u32> {
     raw.split_whitespace()
         .next()
         .and_then(|tok| tok.replace(',', "").parse::<u32>().ok())
 }
 
-/// Parses `"M:SS"` or `"H:MM:SS"` duration strings into [`Duration`].
 pub fn parse_duration_str(raw: &str) -> Duration {
     let parts: Vec<u64> = raw
         .trim()

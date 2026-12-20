@@ -15,8 +15,6 @@ use crate::state::{PlaybackStatus, TrackMetadata, UiCommand};
 
 const DEFAULT_RELATIVE_SEEK_STEP: Duration = Duration::from_secs(10);
 
-/// Bridges Windows System Media Transport Controls (SMTC) via `souvlaki`
-/// to the Async Controller's [`UiCommand`] channel.
 pub struct SmtcManager {
     controls: MediaControls,
     position_ms: Arc<AtomicU64>,
@@ -24,8 +22,6 @@ pub struct SmtcManager {
 }
 
 impl SmtcManager {
-    /// Initializes Windows SMTC attached to the given Win32 `HWND` (`isize`)
-    /// and forwards hardware/overlay media events to `ui_tx`.
     pub fn new(hwnd: isize, ui_tx: mpsc::Sender<UiCommand>) -> Result<Self> {
         if hwnd == 0 {
             return Err(anyhow!("cannot initialize SMTC with null HWND"));
@@ -65,7 +61,6 @@ impl SmtcManager {
         })
     }
 
-    /// Updates Windows SMTC track metadata (title, artist, album, thumbnail URL, duration).
     pub fn update_metadata(&mut self, track: Option<&TrackMetadata>) -> Result<()> {
         let Some(track) = track else {
             self.duration_ms.store(0, Ordering::Relaxed);
@@ -102,7 +97,6 @@ impl SmtcManager {
             .map_err(|err| anyhow!("failed to set SMTC metadata: {err:?}"))
     }
 
-    /// Updates Windows SMTC playback status and timeline position.
     pub fn update_playback(
         &mut self,
         status: PlaybackStatus,
@@ -253,7 +247,7 @@ mod tests {
             ),
             Some(UiCommand::Seek(d)) if d == dur
         ));
-        // Unknown duration leaves the requested position unclamped.
+
         let requested = Duration::from_secs(150);
         assert!(matches!(
             map_media_event(

@@ -9,7 +9,6 @@ fn default_true() -> bool {
     true
 }
 
-/// Metadata describing a YouTube Music track.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackMetadata {
     pub video_id: String,
@@ -20,7 +19,6 @@ pub struct TrackMetadata {
     pub thumbnail_url: String,
 }
 
-/// Metadata describing a YouTube Music playlist in search results.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistSummary {
     pub playlist_id: String,
@@ -30,7 +28,6 @@ pub struct PlaylistSummary {
     pub thumbnail_url: String,
 }
 
-/// Search tab mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchMode {
     #[default]
@@ -38,7 +35,6 @@ pub enum SearchMode {
     Playlists,
 }
 
-/// Current playback state of the audio engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaybackStatus {
     #[default]
@@ -48,7 +44,6 @@ pub enum PlaybackStatus {
     Paused,
 }
 
-/// Queue repeat behavior.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepeatMode {
     #[default]
@@ -58,7 +53,6 @@ pub enum RepeatMode {
 }
 
 impl RepeatMode {
-    /// Cycles through `Off -> All -> One -> Off`.
     pub fn next(self) -> Self {
         match self {
             Self::Off => Self::All,
@@ -68,7 +62,6 @@ impl RepeatMode {
     }
 }
 
-/// UI theme preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
     #[default]
@@ -77,7 +70,6 @@ pub enum ThemeMode {
     Dark,
 }
 
-/// Preferred audio stream quality.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioQuality {
     Normal,
@@ -85,7 +77,6 @@ pub enum AudioQuality {
     High,
 }
 
-/// Persistent user configuration stored in `%APPDATA%\ytm-widget\config.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -113,7 +104,6 @@ impl Default for AppConfig {
     }
 }
 
-/// Downscaled 128x128 RGBA8 album art image for zero-copy sharing via `watch`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlbumArtRgba {
     pub width: u32,
@@ -121,7 +111,6 @@ pub struct AlbumArtRgba {
     pub pixels: Arc<[u8]>,
 }
 
-/// Commands sent from UI / Pill / Tray / SMTC to the Async Controller (`tokio::sync::mpsc`, cap = 64).
 #[derive(Debug)]
 pub enum UiCommand {
     Search {
@@ -158,7 +147,6 @@ pub enum UiCommand {
     Quit,
 }
 
-/// Immutable state snapshot pushed from the Async Controller to the UI (`tokio::sync::watch`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiState {
     pub status: PlaybackStatus,
@@ -177,7 +165,7 @@ pub struct UiState {
     pub search_mode: SearchMode,
     pub search_results: Vec<TrackMetadata>,
     pub playlist_results: Vec<PlaylistSummary>,
-    /// Bounded thumbnail cache for search/playlist rows, keyed by `thumbnail_url`.
+
     pub search_art: Vec<(String, AlbumArtRgba)>,
     pub is_searching: bool,
     pub output_device_name: String,
@@ -187,7 +175,7 @@ pub struct UiState {
     pub show_taskbar_pill: bool,
     pub config: AppConfig,
     pub has_auth_cookies: bool,
-    /// Deferred result message for the cookie save/clear flow (shown in Settings).
+
     pub auth_feedback: Option<String>,
     pub error_banner: Option<String>,
 }
@@ -226,7 +214,6 @@ impl Default for UiState {
     }
 }
 
-/// Commands sent from the Async Controller to the dedicated Decoder Thread (`crossbeam_channel`, cap = 16).
 pub enum AudioCommand {
     LoadAndPlay {
         source: HttpRangeMediaSource,
@@ -254,7 +241,6 @@ impl std::fmt::Debug for AudioCommand {
     }
 }
 
-/// Events emitted by the Decoder Thread / WASAPI Output back to the Async Controller.
 #[derive(Clone, Debug)]
 pub enum AudioEvent {
     PositionUpdate {
