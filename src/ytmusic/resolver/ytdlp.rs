@@ -1,3 +1,5 @@
+use std::process::{Command, Output};
+
 use super::*;
 
 impl StreamResolver {
@@ -185,6 +187,56 @@ pub(crate) fn ytdlp_audio_format_selector(quality: AudioQuality) -> &'static str
     }
 }
 
+fn ytdlp_command(
+    ytdlp_path: &std::path::Path,
+    deno_path: &std::path::Path,
+    format_selector: &str,
+    watch_url: &str,
+    prefer_visionos: bool,
+) -> Command {
+    let mut cmd = Command::new(ytdlp_path);
+    cmd.args([
+        "--no-config",
+        "--skip-download",
+        "--no-playlist",
+        "--no-warnings",
+    ]);
+    if prefer_visionos {
+        cmd.args(["--extractor-args", "youtube:player_client=visionos"]);
+    }
+    cmd.args([
+        "-f",
+        format_selector,
+        "--print",
+        "%(protocol)s\t%(ext)s\t%(abr)s\t%(filesize)s\t%(http_headers)j\t%(url)s",
+        watch_url,
+    ]);
+
+    if deno_path.is_file() {
+        if let Some(deno_dir) = deno_path.parent() {
+            let mut paths: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).collect())
+                .unwrap_or_default();
+            let deno_dir_buf = deno_dir.to_path_buf();
+            if !paths.contains(&deno_dir_buf) {
+                paths.insert(0, deno_dir_buf);
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd
+}
+
 pub(crate) fn find_executable(exe_name: &str, winget_package_prefix: &str) -> std::path::PathBuf {
     use std::path::PathBuf;
 
@@ -229,56 +281,40 @@ pub(crate) async fn resolve_via_ytdlp(
 ) -> Result<ResolvedStream> {
     let video_id = video_id.to_string();
     tokio::task::spawn_blocking(move || {
-        use std::process::Command;
-
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
         let format_selector = ytdlp_audio_format_selector(quality);
 
         let ytdlp_path = find_executable("yt-dlp.exe", "yt-dlp.yt-dlp");
         let deno_path = find_executable("deno.exe", "DenoLand.Deno");
 
-        let mut cmd = Command::new(&ytdlp_path);
-        cmd.args([
-            "--no-config",
-            "--skip-download",
-            "-f",
-            format_selector,
-            "--no-playlist",
-            "--no-warnings",
-            "--print",
-            "%(protocol)s\t%(ext)s\t%(abr)s\t%(filesize)s\t%(http_headers)j\t%(url)s",
-            &watch_url,
-        ]);
+        let run = |prefer_visionos: bool| -> Result<Output> {
+            let mut cmd = ytdlp_command(
+                &ytdlp_path,
+                &deno_path,
+                format_selector,
+                &watch_url,
+                prefer_visionos,
+            );
+            cmd.output().with_context(|| {
+                format!(
+                    "Failed to launch yt-dlp at '{}' (is it installed?)",
+                    ytdlp_path.display()
+                )
+            })
+        };
 
-
-        if deno_path.is_file() {
-            if let Some(deno_dir) = deno_path.parent() {
-                let mut paths: Vec<std::path::PathBuf> = std::env::var_os("PATH")
-                    .map(|p| std::env::split_paths(&p).collect())
-                    .unwrap_or_default();
-                let deno_dir_buf = deno_dir.to_path_buf();
-                if !paths.contains(&deno_dir_buf) {
-                    paths.insert(0, deno_dir_buf);
-                    if let Ok(joined) = std::env::join_paths(paths) {
-                        cmd.env("PATH", joined);
-                    }
-                }
-            }
-        }
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let output = cmd.output().with_context(|| {
-            format!(
-                "Failed to launch yt-dlp at '{}' (is it installed?)",
-                ytdlp_path.display()
-            )
-        })?;
+        let first_output = run(true)?;
+        let output = if first_output.status.success() {
+            first_output
+        } else {
+            let first_error = last_non_empty_line(&String::from_utf8_lossy(&first_output.stderr))
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("exited with {}", first_output.status));
+            warn!(
+                "yt-dlp preferred client failed for {video_id} ({first_error}); retrying with default clients"
+            );
+            run(false)?
+        };
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr_last_line = last_non_empty_line(&stderr);
@@ -452,6 +488,29 @@ mod tests {
         assert_eq!(last_non_empty_line("single line"), Some("single line"));
         assert_eq!(last_non_empty_line(" \n\t\r\n"), None);
         assert_eq!(last_non_empty_line(""), None);
+    }
+
+    #[test]
+    fn ytdlp_command_prefers_visionos_client_when_requested() {
+        let args = |prefer_visionos| {
+            let cmd = ytdlp_command(
+                std::path::Path::new("yt-dlp.exe"),
+                std::path::Path::new("__missing_deno__"),
+                "bestaudio",
+                "https://www.youtube.com/watch?v=test",
+                prefer_visionos,
+            );
+            cmd.get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let preferred = args(true);
+        let default = args(false);
+        assert!(preferred.windows(2).any(|pair| {
+            pair[0] == "--extractor-args" && pair[1] == "youtube:player_client=visionos"
+        }));
+        assert!(!default.iter().any(|arg| arg == "--extractor-args"));
     }
 
     #[test]

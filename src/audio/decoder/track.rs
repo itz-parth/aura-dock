@@ -54,6 +54,7 @@ impl DecoderThread {
         };
 
         let format = probed.format;
+        stats.enable_seeking();
         let Some(track) = format
             .tracks()
             .iter()

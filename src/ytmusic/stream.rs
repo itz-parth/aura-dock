@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::pin::Pin;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -45,6 +45,7 @@ struct SharedStream {
     buffered_bits: Arc<AtomicU32>,
     last_error: Arc<Mutex<Option<String>>>,
     probe: Mutex<ProbeDiagnostics>,
+    seeking_enabled: AtomicBool,
 }
 
 struct ProbeDiagnostics {
@@ -69,6 +70,15 @@ impl SharedStream {
     fn sync_buffered_fraction(&self, state: &RingBufferState) {
         let frac = state.compute_buffered_fraction();
         self.buffered_bits.store(frac.to_bits(), Ordering::Relaxed);
+    }
+
+    fn is_seekable(&self, state: &RingBufferState) -> bool {
+        // Keep the source non-seekable during Symphonia's initial probe. Symphonia's
+        // MP4 reader scans every top-level atom to EOF when the source reports seekable,
+        // which forces a full-file range traversal before playback can begin.
+        self.seeking_enabled.load(Ordering::Acquire)
+            && !state.sequential
+            && state.total_len.is_some()
     }
 }
 
@@ -119,6 +129,7 @@ impl HttpRangeMediaSource {
             buffered_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             last_error: Arc::new(Mutex::new(None)),
             probe: Mutex::new(ProbeDiagnostics::new(&initial_stream)),
+            seeking_enabled: AtomicBool::new(false),
         });
 
         let fetcher_shared = Arc::clone(&shared);
@@ -151,6 +162,11 @@ pub struct StreamStats {
 }
 
 impl StreamStats {
+    /// Allow seeks once Symphonia's initial probe has completed without a full-file scan.
+    pub fn enable_seeking(&self) {
+        self.shared.seeking_enabled.store(true, Ordering::Release);
+    }
+
     pub fn log_probe_failure(&self, error: &dyn std::fmt::Display) {
         if let Ok(probe) = self.shared.probe.lock() {
             warn!(
@@ -305,7 +321,7 @@ impl MediaSource for HttpRangeMediaSource {
         self.shared
             .state
             .lock()
-            .map(|s| !s.sequential && s.total_len.is_some())
+            .map(|s| self.shared.is_seekable(&s))
             .unwrap_or(false)
     }
 
@@ -425,6 +441,18 @@ async fn run_fetcher(
                 retries = 0;
             }
             Err(FetchError::ExpiredUrl(status)) => {
+                if fetch_offset == 0 {
+                    // A freshly resolved URL rejected at byte 0 is usually a client/header
+                    // rejection rather than expiry. Re-resolving repeats the same slow yt-dlp
+                    // extraction and returns another URL that fails the same way, so fall back
+                    // to the yt-dlp pipe immediately when available.
+                    let reason = format!("Stream URL rejected (HTTP {status}) at byte 0");
+                    if try_ytdlp_fallback(&shared, &fallback, generation, fetch_offset, &reason)
+                        .await
+                    {
+                        return;
+                    }
+                }
                 warn!("HTTP {status} for {video_id} at offset {fetch_offset}; attempting re-resolve ({re_resolves}/{MAX_RE_RESOLVES})");
                 if re_resolves >= MAX_RE_RESOLVES || re_resolve.is_none() {
                     let reason = format!(
@@ -563,6 +591,11 @@ async fn try_ytdlp_fallback(
     true
 }
 
+struct PipeAttemptError {
+    message: String,
+    retryable: bool,
+}
+
 fn pump_ytdlp_stdout(
     shared: &Arc<SharedStream>,
     spec: &YtDlpFallback,
@@ -570,23 +603,56 @@ fn pump_ytdlp_stdout(
 ) -> std::result::Result<(), String> {
     let watch_url = format!("https://www.youtube.com/watch?v={}", spec.video_id);
     let ytdlp_path = find_executable("yt-dlp.exe", "yt-dlp.yt-dlp");
+    let deno_path = find_executable("deno.exe", "DenoLand.Deno");
 
-    let mut cmd = Command::new(&ytdlp_path);
-    cmd.args([
-        "--no-config",
-        "--no-playlist",
-        "--no-warnings",
-        "-f",
-        &spec.format_selector,
-        "-o",
-        "-",
+    match pump_ytdlp_stdout_attempt(
+        shared,
+        spec,
+        generation,
         &watch_url,
-    ]);
+        &ytdlp_path,
+        &deno_path,
+        true,
+    ) {
+        Ok(()) => Ok(()),
+        Err(err) if err.retryable => {
+            warn!(
+                "yt-dlp pipe fallback with visionos client failed ({}); retrying with default clients",
+                err.message
+            );
+            pump_ytdlp_stdout_attempt(
+                shared,
+                spec,
+                generation,
+                &watch_url,
+                &ytdlp_path,
+                &deno_path,
+                false,
+            )
+            .map_err(|err| err.message)
+        }
+        Err(err) => Err(err.message),
+    }
+}
+
+fn pump_ytdlp_stdout_attempt(
+    shared: &Arc<SharedStream>,
+    spec: &YtDlpFallback,
+    generation: u64,
+    watch_url: &str,
+    ytdlp_path: &std::path::Path,
+    deno_path: &std::path::Path,
+    prefer_visionos: bool,
+) -> std::result::Result<(), PipeAttemptError> {
+    let mut cmd = Command::new(ytdlp_path);
+    cmd.args(["--no-config", "--no-playlist", "--no-warnings"]);
+    if prefer_visionos {
+        cmd.args(["--extractor-args", "youtube:player_client=visionos"]);
+    }
+    cmd.args(["-f", &spec.format_selector, "-o", "-", watch_url]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    let deno_path = find_executable("deno.exe", "DenoLand.Deno");
     if deno_path.is_file() {
         if let Some(deno_dir) = deno_path.parent() {
             let mut paths: Vec<std::path::PathBuf> = std::env::var_os("PATH")
@@ -609,16 +675,17 @@ fn pump_ytdlp_stdout(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
+    let mut child = cmd.spawn().map_err(|e| PipeAttemptError {
+        message: format!(
             "Failed to launch yt-dlp fallback at '{}': {e}",
             ytdlp_path.display()
-        )
+        ),
+        retryable: false,
     })?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "yt-dlp fallback produced no stdout pipe".to_string())?;
+    let stdout = child.stdout.take().ok_or_else(|| PipeAttemptError {
+        message: "yt-dlp fallback produced no stdout pipe".to_string(),
+        retryable: false,
+    })?;
     let stderr_thread = child.stderr.take().map(|mut stderr| {
         thread::spawn(move || {
             let mut text = String::new();
@@ -651,9 +718,10 @@ fn pump_ytdlp_stdout(
         }
     }
 
-    let status = child
-        .wait()
-        .map_err(|e| format!("Failed waiting for yt-dlp fallback: {e}"))?;
+    let status = child.wait().map_err(|e| PipeAttemptError {
+        message: format!("Failed waiting for yt-dlp fallback: {e}"),
+        retryable: false,
+    })?;
     let stderr_text = stderr_thread
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
@@ -662,19 +730,26 @@ fn pump_ytdlp_stdout(
         .unwrap_or_default();
 
     if let Some(err) = read_error {
-        return Err(format!(
-            "yt-dlp fallback stream read failed after {pumped} bytes: {err}"
-        ));
+        return Err(PipeAttemptError {
+            message: format!("yt-dlp fallback stream read failed after {pumped} bytes: {err}"),
+            retryable: pumped == 0,
+        });
     }
     if pumped == 0 {
-        return Err(format!(
-            "yt-dlp fallback produced no audio data (status: {status}){stderr_suffix}"
-        ));
+        return Err(PipeAttemptError {
+            message: format!(
+                "yt-dlp fallback produced no audio data (status: {status}){stderr_suffix}"
+            ),
+            retryable: true,
+        });
     }
     if !status.success() {
-        return Err(format!(
-            "yt-dlp fallback exited with {status} after {pumped} bytes{stderr_suffix}"
-        ));
+        return Err(PipeAttemptError {
+            message: format!(
+                "yt-dlp fallback exited with {status} after {pumped} bytes{stderr_suffix}"
+            ),
+            retryable: false,
+        });
     }
 
     if let Ok(mut state) = shared.state.lock() {
@@ -1195,6 +1270,37 @@ mod tests {
         assert_eq!(hdr2.as_deref(), Some("bytes=1024-2047"));
     }
 
+    #[test]
+    fn stream_is_not_seekable_until_probe_enables_seeking() {
+        let shared = Arc::new(SharedStream {
+            state: Mutex::new(RingBufferState::new(64 * 1024, Some(1_000_000))),
+            cv: Condvar::new(),
+            seek_notify: Notify::new(),
+            buffered_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            last_error: Arc::new(Mutex::new(None)),
+            probe: Mutex::new(ProbeDiagnostics {
+                protocol: "https".to_string(),
+                ext: "m4a".to_string(),
+                content_type: None,
+                prefix: Vec::new(),
+            }),
+            seeking_enabled: AtomicBool::new(false),
+        });
+        let source = HttpRangeMediaSource {
+            shared: Arc::clone(&shared),
+        };
+        assert!(!source.is_seekable());
+
+        StreamStats {
+            shared: Arc::clone(&shared),
+        }
+        .enable_seeking();
+        assert!(source.is_seekable());
+
+        shared.state.lock().unwrap().sequential = true;
+        assert!(!source.is_seekable());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires network access and yt-dlp"]
     async fn live_stream_probes_and_decodes_first_packets() {
@@ -1230,6 +1336,7 @@ mod tests {
                 let fatal = stats.take_error();
                 panic!("probe failed: {e}; fetcher error: {fatal:?}");
             });
+        stats.enable_seeking();
         let mut format = probed.format;
         let track = format
             .tracks()
