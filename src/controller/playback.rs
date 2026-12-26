@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 
 use crate::app_tray::{update_tray_status, update_tray_tooltip};
 use crate::os::smtc::SmtcManager;
-use crate::state::{AppConfig, PlaybackStatus, TrackMetadata, UiState};
+use crate::state::{AppConfig, AudioCommand, PlaybackStatus, TrackMetadata, UiState};
 use crate::ytmusic::art_cache::ArtCache;
 use crate::ytmusic::client::YtMusicClient;
 use crate::ytmusic::resolver::StreamResolver;
@@ -16,10 +16,11 @@ use super::ControllerMsg;
 
 pub(super) struct TrackServices<'a> {
     pub(super) first_audio_started: &'a Mutex<Option<(Instant, bool)>>,
+    pub(super) audio_cmd_tx: &'a crossbeam_channel::Sender<AudioCommand>,
     pub(super) resolver: &'a Arc<StreamResolver>,
     pub(super) art_cache: &'a Arc<ArtCache>,
     pub(super) yt_client: &'a Arc<YtMusicClient>,
-    pub(super) http_client: &'a reqwest::Client,
+    pub(super) stream_client: &'a reqwest::Client,
     pub(super) internal_tx: &'a mpsc::Sender<ControllerMsg>,
     pub(super) handle: &'a Handle,
 }
@@ -35,14 +36,18 @@ pub(super) fn start_track(
 ) {
     let TrackServices {
         first_audio_started,
+        audio_cmd_tx,
         resolver,
         art_cache,
         yt_client,
-        http_client,
+        stream_client,
         internal_tx,
         handle,
     } = services;
     *first_audio_started.lock().unwrap() = Some((Instant::now(), false));
+    // Stop the previous track immediately while the new stream URL resolves;
+    // otherwise old audio keeps playing behind a "Buffering" UI.
+    super::send_audio(audio_cmd_tx, AudioCommand::Stop);
     state.status = PlaybackStatus::Buffering;
     state.current_track = Some(track.clone());
     state.current_art = art_cache.get_cached(&track.thumbnail_url);
@@ -61,7 +66,7 @@ pub(super) fn start_track(
 
     let res_clone = Arc::clone(resolver);
     let quality = config.audio_quality;
-    let client_clone = http_client.clone();
+    let client_clone = stream_client.clone();
     let tx_stream = internal_tx.clone();
     let h_clone = handle.clone();
     let vid = track.video_id.clone();

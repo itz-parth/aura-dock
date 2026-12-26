@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::{Client, StatusCode};
 use symphonia::core::io::{MediaSource, ReadOnlySource};
@@ -27,6 +27,28 @@ pub const INITIAL_CHUNK_SIZE: usize = 64 * 1024;
 
 const MAX_CHUNK_RETRIES: usize = 3;
 const MAX_RE_RESOLVES: usize = 2;
+
+const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Build the HTTP client used for streaming media bodies.
+///
+/// This client intentionally has no total-request timeout: a response body can stay
+/// open for a long time while the ring buffer applies backpressure, and a request-wide
+/// timeout would abort otherwise healthy playback. `read_timeout` still catches a
+/// connection that stops making progress.
+pub(crate) fn build_stream_http_client() -> Result<Client> {
+    build_stream_http_client_with_read_timeout(STREAM_READ_TIMEOUT)
+}
+
+fn build_stream_http_client_with_read_timeout(read_timeout: Duration) -> Result<Client> {
+    Client::builder()
+        .http1_only()
+        .connect_timeout(STREAM_CONNECT_TIMEOUT)
+        .read_timeout(read_timeout)
+        .build()
+        .context("Failed to build streaming HTTP client")
+}
 
 pub type ReResolveFn = Arc<
     dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<ResolvedStream>> + Send>> + Send + Sync,
@@ -349,6 +371,12 @@ async fn run_fetcher(
     let mut initial_fetch = true;
 
     loop {
+        // Register for seek notifications before inspecting state so a seek racing
+        // with the state check (especially while parked at EOF) cannot be lost.
+        let seek_notified = shared.seek_notify.notified();
+        tokio::pin!(seek_notified);
+        let _ = seek_notified.as_mut().enable();
+
         let (fetch_offset, total_len, generation, closed, eof) = {
             let Ok(state) = shared.state.lock() else {
                 return;
@@ -369,32 +397,42 @@ async fn run_fetcher(
         if fetch_generation != Some(generation) {
             fetch_generation = Some(generation);
             initial_fetch = true;
+            retries = 0;
+            re_resolves = 0;
         }
 
         if eof || total_len.is_some_and(|total| fetch_offset >= total) {
             if let Ok(mut state) = shared.state.lock() {
-                if state.generation == generation {
+                if state.generation == generation && !state.closed {
                     state.eof = true;
                     shared.cv.notify_all();
                 }
             }
 
-            shared.seek_notify.notified().await;
+            seek_notified.await;
             continue;
         }
-
-        wait_for_buffer_space(&shared, generation).await;
 
         let chunk_size = if initial_fetch {
             INITIAL_CHUNK_SIZE
         } else {
             CHUNK_SIZE
         };
-        let range_end = match total_len {
-            Some(total) if total > 0 => (fetch_offset + chunk_size as u64 - 1).min(total - 1),
-            _ => fetch_offset + chunk_size as u64 - 1,
+        let chunk_bytes = match total_len {
+            Some(total) if total > fetch_offset => {
+                (total - fetch_offset).min(chunk_size as u64)
+            }
+            _ => chunk_size as u64,
         };
 
+        // Wait until the entire response chunk fits in the ring buffer. Consuming the
+        // HTTP body only after there is room for all of it avoids holding a response
+        // body open under backpressure for tens of seconds.
+        if !wait_for_buffer_space(&shared, generation, chunk_bytes as usize).await {
+            continue;
+        }
+
+        let range_end = fetch_offset + chunk_bytes - 1;
         let fetch_fut = fetch_range_chunk(
             &shared,
             &client,
@@ -406,8 +444,9 @@ async fn run_fetcher(
         );
         let result = tokio::select! {
             res = fetch_fut => res,
-            _ = shared.seek_notify.notified() => {
+            _ = &mut seek_notified => {
                 retries = 0;
+                re_resolves = 0;
                 continue;
             }
         };
@@ -418,6 +457,7 @@ async fn run_fetcher(
                 reached_eof,
             }) => {
                 retries = 0;
+                re_resolves = 0;
                 initial_fetch = false;
                 if let Ok(mut state) = shared.state.lock() {
                     if state.generation == generation {
@@ -447,9 +487,7 @@ async fn run_fetcher(
                     // extraction and returns another URL that fails the same way, so fall back
                     // to the yt-dlp pipe immediately when available.
                     let reason = format!("Stream URL rejected (HTTP {status}) at byte 0");
-                    if try_ytdlp_fallback(&shared, &fallback, generation, fetch_offset, &reason)
-                        .await
-                    {
+                    if try_ytdlp_fallback(&shared, &fallback, generation, &reason).await {
                         return;
                     }
                 }
@@ -458,12 +496,12 @@ async fn run_fetcher(
                     let reason = format!(
                         "Stream URL rejected (HTTP {status}) after {MAX_RE_RESOLVES} re-resolves"
                     );
-                    if try_ytdlp_fallback(&shared, &fallback, generation, fetch_offset, &reason)
-                        .await
-                    {
+                    if try_ytdlp_fallback(&shared, &fallback, generation, &reason).await {
                         return;
                     }
-                    set_fatal_error(&shared, generation, reason);
+                    if !set_fatal_error(&shared, generation, reason) {
+                        continue;
+                    }
                     return;
                 }
                 if let Some(ref resolver_fn) = re_resolve {
@@ -483,18 +521,12 @@ async fn run_fetcher(
                             let reason = format!(
                                 "Failed to re-resolve expired stream URL (HTTP {status}): {err}"
                             );
-                            if try_ytdlp_fallback(
-                                &shared,
-                                &fallback,
-                                generation,
-                                fetch_offset,
-                                &reason,
-                            )
-                            .await
-                            {
+                            if try_ytdlp_fallback(&shared, &fallback, generation, &reason).await {
                                 return;
                             }
-                            set_fatal_error(&shared, generation, reason);
+                            if !set_fatal_error(&shared, generation, reason) {
+                                continue;
+                            }
                             return;
                         }
                     }
@@ -509,28 +541,42 @@ async fn run_fetcher(
                     if re_resolves < MAX_RE_RESOLVES {
                         if let Some(ref resolver_fn) = re_resolve {
                             re_resolves += 1;
-                            if let Ok(new_stream) = (resolver_fn)(video_id.clone()).await {
-                                if let Ok(mut probe) = shared.probe.lock() {
-                                    *probe = ProbeDiagnostics::new(&new_stream);
+                            match (resolver_fn)(video_id.clone()).await {
+                                Ok(new_stream) => {
+                                    debug!("Re-resolved stream URL after transient error for {video_id}");
+                                    if let Ok(mut probe) = shared.probe.lock() {
+                                        *probe = ProbeDiagnostics::new(&new_stream);
+                                    }
+                                    current_url = new_stream.url;
+                                    current_headers = new_stream.http_headers;
+                                    retries = 0;
+                                    continue;
                                 }
-                                current_url = new_stream.url;
-                                current_headers = new_stream.http_headers;
-                                retries = 0;
-                                continue;
+                                Err(err) => {
+                                    warn!(
+                                        "Failed to re-resolve stream URL for {video_id} after transient error: {err}"
+                                    );
+                                }
                             }
                         }
                     }
-                    if try_ytdlp_fallback(&shared, &fallback, generation, fetch_offset, &msg).await
-                    {
+                    if try_ytdlp_fallback(&shared, &fallback, generation, &msg).await {
                         return;
                     }
-                    set_fatal_error(&shared, generation, msg);
+                    if !set_fatal_error(&shared, generation, msg) {
+                        continue;
+                    }
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(250 * retries as u64)).await;
             }
             Err(FetchError::Fatal(msg)) => {
-                set_fatal_error(&shared, generation, msg);
+                if try_ytdlp_fallback(&shared, &fallback, generation, &msg).await {
+                    return;
+                }
+                if !set_fatal_error(&shared, generation, msg) {
+                    continue;
+                }
                 return;
             }
         }
@@ -541,52 +587,54 @@ async fn try_ytdlp_fallback(
     shared: &Arc<SharedStream>,
     fallback: &Option<YtDlpFallback>,
     generation: u64,
-    fetch_offset: u64,
     reason: &str,
 ) -> bool {
-    if fetch_offset != 0 {
-        return false;
-    }
     let Some(spec) = fallback.clone() else {
         return false;
     };
-    {
+    let skip_bytes = {
         let Ok(mut state) = shared.state.lock() else {
             return false;
         };
-        if state.generation != generation
-            || state.closed
-            || state.unread_bytes() != 0
-            || state.buffer_end_offset() != 0
-        {
+        if state.generation != generation || state.closed {
             return false;
         }
+        // The pipe starts at byte zero of the stream. Bytes already buffered (or
+        // already consumed) must be skipped so newly pushed bytes line up with the
+        // ring buffer's absolute offsets.
+        let skip_bytes = state.buffer_end_offset();
         state.sequential = true;
         state.total_len = None;
         state.eof = false;
         state.error = None;
         shared.sync_buffered_fraction(&state);
-    }
+        skip_bytes
+    };
 
     warn!(
-        "Direct stream fetch failed ({reason}); falling back to yt-dlp stdout pipe for {}",
+        "Direct stream fetch failed ({reason}); falling back to yt-dlp stdout pipe for {} at offset {skip_bytes}",
         spec.video_id
     );
     let shared_pipe = Arc::clone(shared);
     let video_id = spec.video_id.clone();
-    let result =
-        tokio::task::spawn_blocking(move || pump_ytdlp_stdout(&shared_pipe, &spec, generation))
-            .await;
+    let result = tokio::task::spawn_blocking(move || {
+        pump_ytdlp_stdout(&shared_pipe, &spec, generation, skip_bytes)
+    })
+    .await;
     match result {
         Ok(Ok(())) => {
             info!("yt-dlp stdout fallback stream ended for {video_id}");
         }
-        Ok(Err(msg)) => set_fatal_error(shared, generation, msg),
-        Err(join_err) => set_fatal_error(
-            shared,
-            generation,
-            format!("yt-dlp stdout fallback task failed: {join_err}"),
-        ),
+        Ok(Err(msg)) => {
+            set_fatal_error(shared, generation, msg);
+        }
+        Err(join_err) => {
+            set_fatal_error(
+                shared,
+                generation,
+                format!("yt-dlp stdout fallback task failed: {join_err}"),
+            );
+        }
     }
     true
 }
@@ -600,6 +648,7 @@ fn pump_ytdlp_stdout(
     shared: &Arc<SharedStream>,
     spec: &YtDlpFallback,
     generation: u64,
+    skip_bytes: u64,
 ) -> std::result::Result<(), String> {
     let watch_url = format!("https://www.youtube.com/watch?v={}", spec.video_id);
     let ytdlp_path = find_executable("yt-dlp.exe", "yt-dlp.yt-dlp");
@@ -609,6 +658,7 @@ fn pump_ytdlp_stdout(
         shared,
         spec,
         generation,
+        skip_bytes,
         &watch_url,
         &ytdlp_path,
         &deno_path,
@@ -624,6 +674,7 @@ fn pump_ytdlp_stdout(
                 shared,
                 spec,
                 generation,
+                skip_bytes,
                 &watch_url,
                 &ytdlp_path,
                 &deno_path,
@@ -639,6 +690,7 @@ fn pump_ytdlp_stdout_attempt(
     shared: &Arc<SharedStream>,
     spec: &YtDlpFallback,
     generation: u64,
+    skip_bytes: u64,
     watch_url: &str,
     ytdlp_path: &std::path::Path,
     deno_path: &std::path::Path,
@@ -696,6 +748,7 @@ fn pump_ytdlp_stdout_attempt(
 
     let mut source = ReadOnlySource::new(stdout);
     let mut buf = vec![0u8; 64 * 1024];
+    let mut skip_remaining = skip_bytes;
     let mut pumped: u64 = 0;
     let mut read_error: Option<String> = None;
 
@@ -703,12 +756,16 @@ fn pump_ytdlp_stdout_attempt(
         match source.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if !push_pipe_bytes(shared, generation, &buf[..n]) {
+                let data = strip_leading_skipped_bytes(&buf[..n], &mut skip_remaining);
+                if data.is_empty() {
+                    continue;
+                }
+                if !push_pipe_bytes(shared, generation, data) {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Ok(());
                 }
-                pumped += n as u64;
+                pumped += data.len() as u64;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
@@ -732,6 +789,15 @@ fn pump_ytdlp_stdout_attempt(
     if let Some(err) = read_error {
         return Err(PipeAttemptError {
             message: format!("yt-dlp fallback stream read failed after {pumped} bytes: {err}"),
+            retryable: pumped == 0,
+        });
+    }
+    if skip_remaining > 0 {
+        return Err(PipeAttemptError {
+            message: format!(
+                "yt-dlp fallback ended {} bytes before the requested offset {skip_bytes} (status: {status}){stderr_suffix}",
+                skip_remaining
+            ),
             retryable: pumped == 0,
         });
     }
@@ -791,19 +857,23 @@ fn last_non_empty_line(text: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-async fn wait_for_buffer_space(shared: &Arc<SharedStream>, generation: u64) {
+async fn wait_for_buffer_space(
+    shared: &Arc<SharedStream>,
+    generation: u64,
+    required_bytes: usize,
+) -> bool {
     loop {
         let has_space = {
             let Ok(state) = shared.state.lock() else {
-                return;
+                return false;
             };
             if state.closed || state.generation != generation {
-                return;
+                return false;
             }
-            state.capacity().saturating_sub(state.unread_bytes()) >= 16 * 1024
+            state.capacity().saturating_sub(state.unread_bytes()) >= required_bytes
         };
         if has_space {
-            return;
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -817,6 +887,7 @@ enum ChunkOutcome {
     StaleGeneration,
 }
 
+#[derive(Debug)]
 enum FetchError {
     ExpiredUrl(StatusCode),
     Transient(String),
@@ -940,33 +1011,21 @@ async fn fetch_range_chunk(
             let body_str = String::from_utf8_lossy(&body_prefix);
             warn!(body_prefix = %body_str, "Error response body (first 256 bytes)");
         }
+
         return if status == StatusCode::FORBIDDEN
             || status == StatusCode::GONE
             || status == StatusCode::NOT_FOUND
         {
             Err(FetchError::ExpiredUrl(status))
         } else if status == StatusCode::RANGE_NOT_SATISFIABLE {
-            if fetch_offset > 0 {
-                Ok(ChunkOutcome::Completed {
-                    total_bytes: known_total,
-                    reached_eof: true,
-                })
-            } else {
-                Err(FetchError::Fatal(format!(
-                    "Stream server returned HTTP {status} at byte 0"
-                )))
-            }
+            Err(FetchError::Fatal(format!(
+                "Stream server returned HTTP {status} at byte 0"
+            )))
         } else {
             Err(FetchError::Transient(format!(
                 "Unexpected HTTP status: {status}"
             )))
         };
-    }
-    if status == StatusCode::FORBIDDEN
-        || status == StatusCode::GONE
-        || status == StatusCode::NOT_FOUND
-    {
-        return Err(FetchError::ExpiredUrl(status));
     }
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
         if fetch_offset > 0 {
@@ -979,7 +1038,37 @@ async fn fetch_range_chunk(
             "Stream server returned HTTP {status} at byte 0"
         )));
     }
+    if status == StatusCode::FORBIDDEN
+        || status == StatusCode::GONE
+        || status == StatusCode::NOT_FOUND
+    {
+        if fetch_offset != 0 {
+            warn!(
+                status = %status,
+                host = ?host,
+                path = %path,
+                request_offset = fetch_offset,
+                content_type = ?response_content_type,
+                content_range = ?response_content_range,
+                headers_sent = ?sent_header_names,
+                "HTTP error response for stream URL at non-zero offset"
+            );
+        }
+        return Err(FetchError::ExpiredUrl(status));
+    }
     if !status.is_success() {
+        if fetch_offset != 0 {
+            warn!(
+                status = %status,
+                host = ?host,
+                path = %path,
+                request_offset = fetch_offset,
+                content_type = ?response_content_type,
+                content_range = ?response_content_range,
+                headers_sent = ?sent_header_names,
+                "Unexpected HTTP status for stream URL"
+            );
+        }
         return Err(FetchError::Transient(format!(
             "Unexpected HTTP status: {status}"
         )));
@@ -994,12 +1083,19 @@ async fn fetch_range_chunk(
         fetch_offset,
         known_total,
     );
+    let content_range_skip = validate_content_range_start(content_range, fetch_offset)
+        .map_err(FetchError::Transient)?;
+    let skip_prefix = skip_prefix.saturating_add(content_range_skip);
 
+    let max_push_bytes = range_end.saturating_sub(fetch_offset).saturating_add(1) as usize;
     let mut stream = response.bytes_stream();
     let mut received_any = false;
+    let mut pushed_any = false;
+    let mut pushed_total = 0usize;
+    let mut stopped_at_cap = false;
     let mut skip_remaining = skip_prefix;
 
-    while let Some(item) = stream.next().await {
+    'body: while let Some(item) = stream.next().await {
         let chunk = item.map_err(|e| FetchError::Transient(format!("Stream read error: {e}")))?;
         if chunk.is_empty() {
             continue;
@@ -1019,6 +1115,13 @@ async fn fetch_range_chunk(
                     .extend_from_slice(&data[..remaining.min(data.len())]);
             }
         }
+
+        let cap_remaining = max_push_bytes.saturating_sub(pushed_total);
+        if cap_remaining == 0 {
+            stopped_at_cap = true;
+            break 'body;
+        }
+        let data = &data[..data.len().min(cap_remaining)];
 
         let mut offset = 0usize;
         while offset < data.len() {
@@ -1050,8 +1153,20 @@ async fn fetch_range_chunk(
                 offset += written;
             }
         }
+        pushed_any = true;
+        pushed_total += data.len();
+        if pushed_total >= max_push_bytes {
+            stopped_at_cap = true;
+            break 'body;
+        }
     }
 
+    if skip_remaining > 0 {
+        return Err(FetchError::Transient(format!(
+            "HTTP response body ended before requested offset {fetch_offset} ({} bytes still to skip)",
+            skip_remaining
+        )));
+    }
     if !received_any {
         if total_bytes.is_some_and(|t| fetch_offset >= t) {
             return Ok(ChunkOutcome::Completed {
@@ -1063,24 +1178,45 @@ async fn fetch_range_chunk(
             "Empty HTTP response body at byte {fetch_offset} (status {status})"
         )));
     }
+    if !pushed_any {
+        if total_bytes.is_some_and(|t| fetch_offset >= t) {
+            return Ok(ChunkOutcome::Completed {
+                total_bytes,
+                reached_eof: true,
+            });
+        }
+        return Err(FetchError::Transient(format!(
+            "HTTP response produced no new data at byte {fetch_offset} (status {status})"
+        )));
+    }
 
+    let reached_eof = match total_bytes {
+        Some(total) => fetch_offset.saturating_add(pushed_total as u64) >= total,
+        None => !stopped_at_cap,
+    };
     Ok(ChunkOutcome::Completed {
         total_bytes,
-        reached_eof: skip_remaining > 0,
+        reached_eof,
     })
 }
 
-fn set_fatal_error(shared: &Arc<SharedStream>, generation: u64, msg: String) {
+fn set_fatal_error(shared: &Arc<SharedStream>, generation: u64, msg: String) -> bool {
+    // Lock order is state -> last_error everywhere (Seek also follows this order).
+    // Also ignore errors produced by a superseded generation so stale failures do
+    // not leak into a later seek or track.
+    let Ok(mut state) = shared.state.lock() else {
+        return false;
+    };
+    if state.generation != generation || state.closed {
+        return false;
+    }
+    state.error = Some(msg.clone());
+    state.eof = false;
     if let Ok(mut err_guard) = shared.last_error.lock() {
-        *err_guard = Some(msg.clone());
+        *err_guard = Some(msg);
     }
-    if let Ok(mut state) = shared.state.lock() {
-        if state.generation == generation {
-            state.error = Some(msg);
-            state.eof = false;
-            shared.cv.notify_all();
-        }
-    }
+    shared.cv.notify_all();
+    true
 }
 
 fn build_range_request(
@@ -1111,13 +1247,52 @@ fn extract_ipv6_from_url(url: &str) -> Option<String> {
     None
 }
 
-fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
-    let value = header?.trim();
-    let (_, total_str) = value.split_once('/')?;
-    if total_str == "*" {
+fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
+    let value = header.trim();
+    let (unit, rest) = value.split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
-    total_str.trim().parse::<u64>().ok()
+    let (range, total_str) = rest.trim().split_once('/')?;
+    let (start_str, end_str) = range.trim().split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
+    let total_str = total_str.trim();
+    let total = if total_str == "*" {
+        None
+    } else {
+        Some(total_str.parse::<u64>().ok()?)
+    };
+    Some((start, end, total))
+}
+
+fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
+    let (_, _, total) = parse_content_range(header?)?;
+    total
+}
+
+fn validate_content_range_start(
+    content_range: Option<&str>,
+    fetch_offset: u64,
+) -> std::result::Result<u64, String> {
+    let Some(header) = content_range else {
+        return Ok(0);
+    };
+    if header.trim().is_empty() {
+        return Ok(0);
+    }
+    let Some((start, _end, _total)) = parse_content_range(header) else {
+        return Err(format!("Unparseable Content-Range header: {header:?}"));
+    };
+    if start > fetch_offset {
+        return Err(format!(
+            "Content-Range starts at byte {start}, but byte {fetch_offset} was requested"
+        ));
+    }
+    Ok(fetch_offset - start)
 }
 
 fn parse_content_length(header: Option<&str>) -> Option<u64> {
@@ -1154,6 +1329,10 @@ fn compute_range_metadata(
             (None, len) => len,
         };
         (total, skip_prefix)
+    } else if status == StatusCode::PARTIAL_CONTENT {
+        // A 206 without a parseable Content-Range only tells us about this chunk;
+        // never treat its Content-Length as the total stream length.
+        (known_total, 0)
     } else {
         (known_total.or(content_len), 0)
     }
@@ -1180,6 +1359,160 @@ mod tests {
         );
         assert_eq!(parse_content_range_total(Some("bytes 0-100/*")), None);
         assert_eq!(parse_content_range_total(None), None);
+    }
+
+    #[test]
+    fn validate_content_range_start_rejects_wrong_offset() {
+        assert_eq!(
+            validate_content_range_start(Some("bytes 1024-2047/4096"), 1024),
+            Ok(0)
+        );
+        assert_eq!(
+            validate_content_range_start(Some("bytes 0-1023/4096"), 1024),
+            Ok(1024)
+        );
+        assert!(validate_content_range_start(Some("bytes 2048-4095/4096"), 1024).is_err());
+        assert!(validate_content_range_start(Some("bytes garbage"), 1024).is_err());
+        assert_eq!(validate_content_range_start(None, 1024), Ok(0));
+    }
+
+    #[test]
+    fn partial_content_without_content_range_does_not_invent_total_length() {
+        let (total, skip) =
+            compute_range_metadata(StatusCode::PARTIAL_CONTENT, None, Some("65536"), 65536, None);
+        assert_eq!(total, None);
+        assert_eq!(skip, 0);
+
+        let (known_total, skip_known) = compute_range_metadata(
+            StatusCode::PARTIAL_CONTENT,
+            None,
+            Some("65536"),
+            65536,
+            Some(1_000_000),
+        );
+        assert_eq!(known_total, Some(1_000_000));
+        assert_eq!(skip_known, 0);
+    }
+
+    fn test_shared(capacity: usize, total_len: Option<u64>) -> Arc<SharedStream> {
+        Arc::new(SharedStream {
+            state: Mutex::new(RingBufferState::new(capacity, total_len)),
+            cv: Condvar::new(),
+            seek_notify: Notify::new(),
+            buffered_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            last_error: Arc::new(Mutex::new(None)),
+            probe: Mutex::new(ProbeDiagnostics {
+                protocol: "https".to_string(),
+                ext: "m4a".to_string(),
+                content_type: None,
+                prefix: Vec::new(),
+            }),
+            seeking_enabled: AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn set_fatal_error_ignores_stale_generation() {
+        let shared = test_shared(1024, Some(2048));
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.generation = 5;
+        }
+        assert!(!set_fatal_error(&shared, 4, "stale error".to_string()));
+        assert!(shared.state.lock().unwrap().error.is_none());
+        assert!(shared.last_error.lock().unwrap().is_none());
+
+        assert!(set_fatal_error(&shared, 5, "current error".to_string()));
+        assert_eq!(
+            shared.state.lock().unwrap().error.as_deref(),
+            Some("current error")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_range_caps_200_full_body_and_skips_prefix() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 2048];
+            let _ = conn.read(&mut req);
+            let body: Vec<u8> = (0u8..100).collect();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            use std::io::Write as _;
+            conn.write_all(head.as_bytes()).unwrap();
+            conn.write_all(&body).unwrap();
+        });
+
+        let client = build_stream_http_client().expect("client");
+        let shared = test_shared(1024, None);
+        let outcome = fetch_range_chunk(
+            &shared,
+            &client,
+            &format!("http://{addr}/audio"),
+            &[],
+            10..=19,
+            None,
+            0,
+        )
+        .await
+        .expect("fetch should succeed");
+
+        match outcome {
+            ChunkOutcome::Completed {
+                total_bytes,
+                reached_eof,
+            } => {
+                assert_eq!(total_bytes, Some(100));
+                assert!(!reached_eof);
+            }
+            ChunkOutcome::StaleGeneration => panic!("unexpected stale generation"),
+        }
+
+        let mut state = shared.state.lock().unwrap();
+        assert_eq!(state.buffer_start_offset, 0);
+        assert_eq!(state.buffer_end_offset(), 10);
+        let mut out = [0u8; 16];
+        let n = state.read_available(&mut out);
+        assert_eq!(n, 10);
+        assert_eq!(&out[..n], &(10u8..20).collect::<Vec<_>>()[..]);
+        drop(state);
+        server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetch_range_rejects_mismatched_content_range() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut req = [0u8; 2048];
+            let _ = conn.read(&mut req);
+            use std::io::Write as _;
+            let _ = conn.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 500-599/1000\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+            );
+        });
+
+        let client = build_stream_http_client().expect("client");
+        let shared = test_shared(1024, None);
+        let err = fetch_range_chunk(
+            &shared,
+            &client,
+            &format!("http://{addr}/audio"),
+            &[],
+            0..=9,
+            None,
+            0,
+        )
+        .await
+        .err()
+        .expect("mismatched Content-Range must fail");
+        assert!(matches!(err, FetchError::Transient(msg) if msg.contains("Content-Range")));
+        server.join().unwrap();
     }
 
     #[test]
@@ -1313,11 +1646,7 @@ mod tests {
         let stream = crate::ytmusic::resolver::resolve_via_ytdlp(video_id, AudioQuality::High)
             .await
             .expect("yt-dlp resolve should succeed");
-        let client = Client::builder()
-            .http1_only()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("reqwest client");
+        let client = build_stream_http_client().expect("reqwest stream client");
         let handle = Handle::current();
         let source =
             HttpRangeMediaSource::new(&handle, client, video_id.to_string(), stream, None, None);
@@ -1401,11 +1730,7 @@ mod tests {
             http_headers: vec![],
             resolved_at: std::time::Instant::now(),
         };
-        let client = Client::builder()
-            .http1_only()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("reqwest client");
+        let client = build_stream_http_client().expect("reqwest stream client");
         let source = HttpRangeMediaSource::new(
             &Handle::current(),
             client,

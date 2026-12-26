@@ -18,6 +18,8 @@ pub struct OutputControls {
 
     paused: Arc<AtomicBool>,
 
+    flush_requested: Arc<AtomicBool>,
+
     device_changed: Arc<AtomicBool>,
 }
 
@@ -26,8 +28,17 @@ impl OutputControls {
         Self {
             target_volume_bits: Arc::new(AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits())),
             paused: Arc::new(AtomicBool::new(false)),
+            flush_requested: Arc::new(AtomicBool::new(false)),
             device_changed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn request_flush(&self) {
+        self.flush_requested.store(true, Ordering::Release);
+    }
+
+    fn take_flush_requested(&self) -> bool {
+        self.flush_requested.swap(false, Ordering::AcqRel)
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -115,6 +126,48 @@ impl AudioOutput {
                 err_fn,
                 None,
             )?,
+            SampleFormat::I8 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [i8], _| state.fill_buffer(data),
+                err_fn,
+                None,
+            )?,
+            SampleFormat::I32 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [i32], _| state.fill_buffer(data),
+                err_fn,
+                None,
+            )?,
+            SampleFormat::I64 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [i64], _| state.fill_buffer(data),
+                err_fn,
+                None,
+            )?,
+            SampleFormat::U8 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [u8], _| state.fill_buffer(data),
+                err_fn,
+                None,
+            )?,
+            SampleFormat::U32 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [u32], _| state.fill_buffer(data),
+                err_fn,
+                None,
+            )?,
+            SampleFormat::U64 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [u64], _| state.fill_buffer(data),
+                err_fn,
+                None,
+            )?,
+            SampleFormat::F64 => device.build_output_stream(
+                &stream_config,
+                move |data: &mut [f64], _| state.fill_buffer(data),
+                err_fn,
+                None,
+            )?,
             other => {
                 anyhow::bail!("Unsupported WASAPI sample format: {other:?}");
             }
@@ -147,6 +200,9 @@ struct CallbackState {
 impl CallbackState {
     #[inline]
     fn fill_buffer<T: Sample + FromSample<f32>>(&mut self, output: &mut [T]) {
+        if self.controls.take_flush_requested() {
+            self.consumer.clear();
+        }
         let paused = self.controls.paused.load(Ordering::Acquire);
         let target_vol = if paused {
             0.0
@@ -176,5 +232,31 @@ impl CallbackState {
                 *sample = T::from_sample((pcm * self.current_vol).clamp(-1.0, 1.0));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ringbuf::traits::Producer;
+
+    #[test]
+    fn flush_request_clears_buffered_audio_before_mixing() {
+        let controls = OutputControls::new(1.0);
+        let rb = HeapRb::<f32>::new(64);
+        let (mut prod, cons) = rb.split();
+        prod.push_slice(&[0.5f32; 32]);
+
+        let mut state = CallbackState {
+            consumer: cons,
+            controls: controls.clone(),
+            channels: 2,
+            current_vol: 1.0,
+            ramp_step: 1.0,
+        };
+        let mut out = [0.0f32; 4];
+        controls.request_flush();
+        state.fill_buffer(&mut out);
+        assert!(out.iter().all(|&sample| sample == 0.0));
     }
 }

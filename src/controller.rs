@@ -25,7 +25,7 @@ use crate::ui::FlyoutController;
 use crate::ytmusic::art_cache::ArtCache;
 use crate::ytmusic::client::YtMusicClient;
 use crate::ytmusic::resolver::StreamResolver;
-use crate::ytmusic::stream::HttpRangeMediaSource;
+use crate::ytmusic::stream::{build_stream_http_client, HttpRangeMediaSource};
 
 use crate::app_tray::{
     poll_tray_on_main_thread, update_tray_flyout_visible, update_tray_pill_visible,
@@ -124,6 +124,12 @@ pub(crate) async fn run_controller(
         .timeout(Duration::from_secs(20))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
+    // Streaming media bodies can live for the whole track and intentionally apply
+    // backpressure via the ring buffer, so they must not use the 20s API timeout.
+    let stream_http_client = build_stream_http_client().unwrap_or_else(|err| {
+        warn!("Failed to build dedicated streaming HTTP client ({err:#}); using shared client");
+        http_client.clone()
+    });
 
     let warmup_client = http_client.clone();
     tokio::spawn(async move {
@@ -238,10 +244,11 @@ pub(crate) async fn run_controller(
                             track, gen, &mut state, &config, &mut smtc,
                             TrackServices {
                                 first_audio_started: &first_audio_started,
+                                audio_cmd_tx: &audio_cmd_tx,
                                 resolver: &resolver,
                                 art_cache: &art_cache,
                                 yt_client: &yt_client,
-                                http_client: &http_client,
+                                stream_client: &stream_http_client,
                                 internal_tx: &internal_tx,
                                 handle: &handle,
                             },
@@ -262,10 +269,11 @@ pub(crate) async fn run_controller(
                                 track, gen, &mut state, &config, &mut smtc,
                                 TrackServices {
                                 first_audio_started: &first_audio_started,
+                                audio_cmd_tx: &audio_cmd_tx,
                                 resolver: &resolver,
                                 art_cache: &art_cache,
                                 yt_client: &yt_client,
-                                http_client: &http_client,
+                                stream_client: &stream_http_client,
                                 internal_tx: &internal_tx,
                                 handle: &handle,
                             },
@@ -303,10 +311,11 @@ pub(crate) async fn run_controller(
                                         track, gen, &mut state, &config, &mut smtc,
                                         TrackServices {
                                 first_audio_started: &first_audio_started,
+                                audio_cmd_tx: &audio_cmd_tx,
                                 resolver: &resolver,
                                 art_cache: &art_cache,
                                 yt_client: &yt_client,
-                                http_client: &http_client,
+                                stream_client: &stream_http_client,
                                 internal_tx: &internal_tx,
                                 handle: &handle,
                             },
@@ -332,10 +341,11 @@ pub(crate) async fn run_controller(
                                     track, gen, &mut state, &config, &mut smtc,
                                     TrackServices {
                                 first_audio_started: &first_audio_started,
+                                audio_cmd_tx: &audio_cmd_tx,
                                 resolver: &resolver,
                                 art_cache: &art_cache,
                                 yt_client: &yt_client,
-                                http_client: &http_client,
+                                stream_client: &stream_http_client,
                                 internal_tx: &internal_tx,
                                 handle: &handle,
                             },
@@ -361,6 +371,7 @@ pub(crate) async fn run_controller(
                         }
                     }
                     UiCommand::Stop => {
+                        load_gen.fetch_add(1, Ordering::SeqCst);
                         send_audio(&audio_cmd_tx, AudioCommand::Stop);
                         state.status = PlaybackStatus::Stopped;
                         state.position = Duration::ZERO;
@@ -382,16 +393,18 @@ pub(crate) async fn run_controller(
                                 next_track, gen, &mut state, &config, &mut smtc,
                                 TrackServices {
                                 first_audio_started: &first_audio_started,
+                                audio_cmd_tx: &audio_cmd_tx,
                                 resolver: &resolver,
                                 art_cache: &art_cache,
                                 yt_client: &yt_client,
-                                http_client: &http_client,
+                                stream_client: &stream_http_client,
                                 internal_tx: &internal_tx,
                                 handle: &handle,
                             },
                                 false,
                             );
                         } else {
+                            load_gen.fetch_add(1, Ordering::SeqCst);
                             send_audio(&audio_cmd_tx, AudioCommand::Stop);
                             state.status = PlaybackStatus::Stopped;
                             state.position = Duration::ZERO;
@@ -434,10 +447,11 @@ pub(crate) async fn run_controller(
                                         prev_track, gen, &mut state, &config, &mut smtc,
                                         TrackServices {
                                 first_audio_started: &first_audio_started,
+                                audio_cmd_tx: &audio_cmd_tx,
                                 resolver: &resolver,
                                 art_cache: &art_cache,
                                 yt_client: &yt_client,
-                                http_client: &http_client,
+                                stream_client: &stream_http_client,
                                 internal_tx: &internal_tx,
                                 handle: &handle,
                             },
@@ -702,7 +716,11 @@ pub(crate) async fn run_controller(
                             state.stream_bitrate_kbps = bitrate_kbps;
                             let sent = send_audio(
                                 &audio_cmd_tx,
-                                AudioCommand::LoadAndPlay { source, format_hint },
+                                AudioCommand::LoadAndPlay {
+                                    source,
+                                    format_hint,
+                                    generation: gen,
+                                },
                             );
                             if !sent {
                                 error!("Failed to send LoadAndPlay to decoder thread");
@@ -727,6 +745,8 @@ pub(crate) async fn run_controller(
                     }
                     ControllerMsg::StreamFailed { gen, error } => {
                         if load_gen.load(Ordering::SeqCst) == gen {
+                            load_gen.fetch_add(1, Ordering::SeqCst);
+                            send_audio(&audio_cmd_tx, AudioCommand::Stop);
                             state.status = PlaybackStatus::Stopped;
                             state.position = Duration::ZERO;
                             state.error_banner = Some(error);
@@ -761,7 +781,30 @@ pub(crate) async fn run_controller(
 
                 let mut state_dirty = false;
                 while let Ok(ev) = audio_event_rx.try_recv() {
-                    if matches!(ev, AudioEvent::PositionUpdate { .. } | AudioEvent::Buffering(false)) {
+                    let current_gen = load_gen.load(Ordering::SeqCst);
+                    match &ev {
+                        AudioEvent::PositionUpdate { generation, .. }
+                        | AudioEvent::Buffering { generation, .. }
+                        | AudioEvent::TrackEnded { generation }
+                        | AudioEvent::Error { generation, .. } => {
+                            if *generation != current_gen {
+                                debug!(
+                                    "Discarding stale audio event {ev:?} (gen {generation}, current {current_gen})"
+                                );
+                                continue;
+                            }
+                        }
+                        AudioEvent::OutputInfo { .. } | AudioEvent::DeviceChanged => {}
+                    }
+
+                    if matches!(
+                        ev,
+                        AudioEvent::PositionUpdate { .. }
+                            | AudioEvent::Buffering {
+                                is_buffering: false,
+                                ..
+                            }
+                    ) {
                         let mut timer = first_audio_started.lock().unwrap();
                         if let Some((started, true)) = *timer {
                             info!(time_to_first_audio_ms = started.elapsed().as_millis() as u64, "First audio ready");
@@ -769,7 +812,7 @@ pub(crate) async fn run_controller(
                         }
                     }
                     match ev {
-                        AudioEvent::PositionUpdate { position, buffered_fraction } => {
+                        AudioEvent::PositionUpdate { position, buffered_fraction, .. } => {
                             state.position = position;
                             state.buffered_fraction = buffered_fraction;
                             if state.status == PlaybackStatus::Buffering {
@@ -796,7 +839,7 @@ pub(crate) async fn run_controller(
                             state.output_sample_rate_hz = sample_rate_hz;
                             state_dirty = true;
                         }
-                        AudioEvent::Buffering(is_buffering) => {
+                        AudioEvent::Buffering { is_buffering, .. } => {
                             let was_paused = state.status == PlaybackStatus::Paused;
                             state.status = if is_buffering {
                                 if was_paused { PlaybackStatus::Paused } else { PlaybackStatus::Buffering }
@@ -817,7 +860,7 @@ pub(crate) async fn run_controller(
                             update_tray_status(state.status);
                             state_dirty = true;
                         }
-                        AudioEvent::TrackEnded => {
+                        AudioEvent::TrackEnded { .. } => {
                             if let Some(next_track) = queue.advance_next(false).cloned() {
                                 sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
                                 let gen = load_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -825,16 +868,18 @@ pub(crate) async fn run_controller(
                                     next_track, gen, &mut state, &config, &mut smtc,
                                     TrackServices {
                                 first_audio_started: &first_audio_started,
+                                audio_cmd_tx: &audio_cmd_tx,
                                 resolver: &resolver,
                                 art_cache: &art_cache,
                                 yt_client: &yt_client,
-                                http_client: &http_client,
+                                stream_client: &stream_http_client,
                                 internal_tx: &internal_tx,
                                 handle: &handle,
                             },
                                     false,
                                 );
                             } else {
+                                load_gen.fetch_add(1, Ordering::SeqCst);
                                 state.status = PlaybackStatus::Stopped;
                                 state.position = Duration::ZERO;
                                 state.buffered_fraction = 0.0;
@@ -851,14 +896,16 @@ pub(crate) async fn run_controller(
                         AudioEvent::DeviceChanged => {
                             info!("Audio output device changed; decoder hot-swapped WASAPI stream");
                         }
-                        AudioEvent::Error(err) => {
-                            warn!("Audio decoder error: {err}");
+                        AudioEvent::Error { message, .. } => {
+                            warn!("Audio decoder error: {message}");
+                            // Invalidate any remaining events from the failed load.
+                            load_gen.fetch_add(1, Ordering::SeqCst);
                             state.status = PlaybackStatus::Stopped;
                             state.position = Duration::ZERO;
                             state.buffered_fraction = 0.0;
                             state.stream_format_hint.clear();
                             state.stream_bitrate_kbps = 0;
-                            state.error_banner = Some(err);
+                            state.error_banner = Some(message);
                             *first_audio_started.lock().unwrap() = None;
                             if let Some(smtc_mgr) = smtc.as_mut() {
                                 let _ = smtc_mgr.update_playback(PlaybackStatus::Stopped, Some(Duration::ZERO));

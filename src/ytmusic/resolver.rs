@@ -24,6 +24,10 @@ pub const PREFETCH_LEAD_TIME: Duration = Duration::from_secs(15);
 
 const STREAM_URL_TTL: Duration = Duration::from_secs(5 * 3600);
 
+const PREFETCH_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
+type PrefetchKey = (String, AudioQuality);
+
 const NORMAL_TARGET_BITRATE: u64 = 128_000;
 
 const HIGH_PREFERRED_BITRATE: u64 = 160_000;
@@ -55,8 +59,22 @@ impl ResolvedStream {
 #[derive(Clone, Default)]
 pub struct StreamResolver {
     client: ReqwestClient,
-    prefetched: Arc<Mutex<HashMap<String, ResolvedStream>>>,
-    in_flight: Arc<Mutex<HashMap<String, watch::Sender<()>>>>,
+    prefetched: Arc<Mutex<HashMap<PrefetchKey, ResolvedStream>>>,
+    in_flight: Arc<Mutex<HashMap<PrefetchKey, watch::Sender<()>>>>,
+    last_prefetch_attempt: Arc<Mutex<HashMap<PrefetchKey, Instant>>>,
+}
+
+struct InFlightGuard {
+    resolver: StreamResolver,
+    key: PrefetchKey,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut in_flight) = self.resolver.in_flight.lock() {
+            in_flight.remove(&self.key);
+        }
+    }
 }
 
 impl StreamResolver {
@@ -69,17 +87,18 @@ impl StreamResolver {
 
     pub async fn resolve(&self, video_id: &str, quality: AudioQuality) -> Result<ResolvedStream> {
         let started = Instant::now();
+        let key: PrefetchKey = (video_id.to_string(), quality);
         loop {
             let pending = {
                 let flights = self.in_flight.lock().ok();
-                if let Some(cached) = self.take_prefetched(video_id) {
+                if let Some(cached) = self.take_prefetched(&key) {
                     debug!("Using pre-fetched stream URL for {video_id}");
                     info!(video_id = %cached.video_id, resolve_ms = started.elapsed().as_millis() as u64, backend = "cache", "Stream resolved");
                     return Ok(cached);
                 }
                 flights
                     .as_ref()
-                    .and_then(|f| f.get(video_id).map(|tx| tx.subscribe()))
+                    .and_then(|f| f.get(&key).map(|tx| tx.subscribe()))
             };
             let Some(mut pending) = pending else { break };
             debug!("Awaiting in-flight pre-fetch for {video_id}");
@@ -89,9 +108,13 @@ impl StreamResolver {
         self.resolve_uncached(video_id, quality).await
     }
 
-    fn take_prefetched(&self, video_id: &str) -> Option<ResolvedStream> {
+    fn take_prefetched(&self, key: &PrefetchKey) -> Option<ResolvedStream> {
         let mut cache = self.prefetched.lock().ok()?;
-        cache.remove(video_id).filter(|stream| !stream.is_expired())
+        let entry = cache.remove(key);
+        if let Ok(mut attempts) = self.last_prefetch_attempt.lock() {
+            attempts.remove(key);
+        }
+        entry.filter(|stream| !stream.is_expired())
     }
 
     pub async fn resolve_uncached(
@@ -100,7 +123,7 @@ impl StreamResolver {
         quality: AudioQuality,
     ) -> Result<ResolvedStream> {
         let started = Instant::now();
-        self.invalidate_prefetch(video_id);
+        self.invalidate_prefetch(video_id, quality);
 
         match self.resolve_via_innertube(video_id, quality).await {
             Ok(stream) => {
@@ -171,6 +194,7 @@ impl StreamResolver {
         if video_id.trim().is_empty() {
             return;
         }
+        let key: PrefetchKey = (video_id.to_string(), quality);
 
         {
             let Ok(mut in_flight) = self.in_flight.lock() else {
@@ -179,49 +203,69 @@ impl StreamResolver {
             let Ok(cache) = self.prefetched.lock() else {
                 return;
             };
-            if in_flight.contains_key(video_id)
+            let Ok(mut attempts) = self.last_prefetch_attempt.lock() else {
+                return;
+            };
+            if in_flight.contains_key(&key)
                 || cache
-                    .get(video_id)
+                    .get(&key)
                     .is_some_and(|stream| !stream.is_expired())
+                || attempts
+                    .get(&key)
+                    .is_some_and(|last| last.elapsed() < PREFETCH_RETRY_COOLDOWN)
             {
                 return;
             }
             let (tx, _) = watch::channel(());
-            in_flight.insert(video_id.to_string(), tx);
+            in_flight.insert(key.clone(), tx);
+            attempts.insert(key.clone(), Instant::now());
         }
 
         let resolver = self.clone();
         let target_id = video_id.to_string();
         handle.spawn(async move {
+            let _guard = InFlightGuard {
+                resolver: resolver.clone(),
+                key: key.clone(),
+            };
             debug!("Pre-fetching stream URL for {target_id}");
             let result = resolver.resolve_uncached(&target_id, quality).await;
-            if let Ok(mut in_flight) = resolver.in_flight.lock() {
-                match result {
-                    Ok(stream) => {
-                        if let Ok(mut cache) = resolver.prefetched.lock() {
-                            cache.retain(|_, entry| !entry.is_expired());
-                            if cache.len() >= 8 {
-                                if let Some(oldest) = cache
-                                    .iter()
-                                    .min_by_key(|(_, entry)| entry.resolved_at)
-                                    .map(|(id, _)| id.clone())
-                                {
-                                    cache.remove(&oldest);
-                                }
+            match result {
+                Ok(stream) => {
+                    if let Ok(mut cache) = resolver.prefetched.lock() {
+                        cache.retain(|_, entry| !entry.is_expired());
+                        if cache.len() >= 8 {
+                            if let Some(oldest) = cache
+                                .iter()
+                                .min_by_key(|(_, entry)| entry.resolved_at)
+                                .map(|(key, _)| key.clone())
+                            {
+                                cache.remove(&oldest);
                             }
-                            cache.insert(target_id.clone(), stream);
                         }
+                        cache.insert(key.clone(), stream);
                     }
-                    Err(err) => warn!("Pre-fetch failed for {target_id}: {err}"),
+                    if let Ok(mut attempts) = resolver.last_prefetch_attempt.lock() {
+                        attempts.remove(&key);
+                    }
                 }
-                in_flight.remove(&target_id);
+                Err(err) => {
+                    warn!("Pre-fetch failed for {target_id}: {err}");
+                    if let Ok(mut attempts) = resolver.last_prefetch_attempt.lock() {
+                        attempts.insert(key.clone(), Instant::now());
+                    }
+                }
             }
         });
     }
 
-    pub fn invalidate_prefetch(&self, video_id: &str) {
+    pub fn invalidate_prefetch(&self, video_id: &str, quality: AudioQuality) {
+        let key: PrefetchKey = (video_id.to_string(), quality);
         if let Ok(mut guard) = self.prefetched.lock() {
-            guard.remove(video_id);
+            guard.remove(&key);
+        }
+        if let Ok(mut attempts) = self.last_prefetch_attempt.lock() {
+            attempts.remove(&key);
         }
     }
 }
@@ -252,5 +296,56 @@ mod tests {
             Duration::from_secs(175),
             Duration::from_secs(180)
         ));
+    }
+
+    fn test_resolved(video_id: &str, bitrate: u64) -> ResolvedStream {
+        ResolvedStream {
+            video_id: video_id.to_string(),
+            url: format!("https://example.com/{video_id}"),
+            format_hint: "m4a".to_string(),
+            protocol: "https".to_string(),
+            ext: "m4a".to_string(),
+            content_length: Some(1000),
+            bitrate,
+            http_headers: Vec::new(),
+            resolved_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn prefetch_cache_is_keyed_by_quality() {
+        let resolver = StreamResolver::default();
+        let high_key = ("vid".to_string(), AudioQuality::High);
+        let normal_key = ("vid".to_string(), AudioQuality::Normal);
+        resolver
+            .prefetched
+            .lock()
+            .unwrap()
+            .insert(high_key.clone(), test_resolved("vid", 160_000));
+        resolver
+            .prefetched
+            .lock()
+            .unwrap()
+            .insert(normal_key.clone(), test_resolved("vid", 64_000));
+
+        let taken = resolver.take_prefetched(&high_key).expect("high quality cache");
+        assert_eq!(taken.bitrate, 160_000);
+        assert!(resolver.prefetched.lock().unwrap().contains_key(&normal_key));
+    }
+
+    #[test]
+    fn in_flight_guard_removes_entry_on_drop() {
+        let resolver = StreamResolver::default();
+        let key = ("vid".to_string(), AudioQuality::High);
+        let (tx, _) = watch::channel(());
+        resolver.in_flight.lock().unwrap().insert(key.clone(), tx);
+        {
+            let _guard = InFlightGuard {
+                resolver: resolver.clone(),
+                key: key.clone(),
+            };
+            assert!(resolver.in_flight.lock().unwrap().contains_key(&key));
+        }
+        assert!(!resolver.in_flight.lock().unwrap().contains_key(&key));
     }
 }

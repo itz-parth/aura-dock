@@ -9,10 +9,12 @@ impl DecoderThread {
     }
 
     pub(super) fn rebuild_output(&mut self) -> Result<(u32, usize)> {
+        let previous_format = self
+            .output
+            .as_ref()
+            .map(|out| (out.sample_rate, out.channels));
         self.output = None;
         self.producer = None;
-        self.pending_pcm.clear();
-        self.pending_offset = 0;
 
         let (out, prod) = AudioOutput::open_default_with_buffer(
             self.controls.clone(),
@@ -23,10 +25,27 @@ impl DecoderThread {
         let channels = out.channels;
         let device_name = out.device_name.clone();
 
-        let new_resampler = if let Some(ref active) = self.active {
+        let same_format = previous_format == Some((rate, channels));
+        if previous_format.is_some() && !same_format {
+            // Pending samples were rendered for the old device format and cannot be
+            // replayed into the new ring buffer.
+            self.pending_pcm.clear();
+            self.pending_offset = 0;
+        }
+
+        let new_resampler = if let Some(ref mut active) = self.active {
             match active.decoder.codec_params().sample_rate {
                 Some(src_rate) if src_rate != rate => {
-                    Some(TrackResampler::new(src_rate, rate, channels)?)
+                    let reusable = same_format
+                        && active
+                            .resampler
+                            .as_ref()
+                            .is_some_and(|r| r.in_rate == src_rate);
+                    if reusable {
+                        active.resampler.take()
+                    } else {
+                        Some(TrackResampler::new(src_rate, rate, channels)?)
+                    }
                 }
                 _ => None,
             }

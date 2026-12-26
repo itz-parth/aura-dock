@@ -15,6 +15,17 @@ impl DecoderThread {
         let packet = match active.format.next_packet() {
             Ok(pkt) => pkt,
             Err(SymphoniaError::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof => {
+                if let Some(fatal) = active.stats.take_error() {
+                    tracing::error!("Stream I/O error reported at demux EOF: {fatal}");
+                    let generation = self.generation;
+                    self.active = None;
+                    self.consecutive_decode_io_errors = 0;
+                    let _ = self.event_tx.try_send(AudioEvent::Error {
+                        generation,
+                        message: fatal,
+                    });
+                    return DecodeOutcome::Error;
+                }
                 self.pending_pcm.clear();
                 self.pending_offset = 0;
                 if let Some(ref mut resampler) = active.resampler {
@@ -36,8 +47,12 @@ impl DecoderThread {
                     .take_error()
                     .unwrap_or_else(|| format!("Stream read error: {err}"));
                 tracing::error!("Demux error: {msg} (raw: {err})");
+                let generation = self.generation;
                 self.active = None;
-                let _ = self.event_tx.try_send(AudioEvent::Error(msg));
+                let _ = self.event_tx.try_send(AudioEvent::Error {
+                    generation,
+                    message: msg,
+                });
                 return DecodeOutcome::Error;
             }
         };
@@ -51,6 +66,7 @@ impl DecoderThread {
                 let t = tb.calc_time(packet.ts());
                 let pos = Duration::from_secs(t.seconds) + Duration::from_secs_f64(t.frac);
                 let _ = self.event_tx.try_send(AudioEvent::PositionUpdate {
+                    generation: self.generation,
                     position: pos,
                     buffered_fraction: active.stats.buffered_fraction(),
                 });
@@ -67,9 +83,13 @@ impl DecoderThread {
             Err(SymphoniaError::IoError(err)) => {
                 if let Some(fatal) = active.stats.take_error() {
                     tracing::error!("Fatal stream I/O error during decode: {fatal} (raw: {err})");
+                    let generation = self.generation;
                     self.active = None;
                     self.consecutive_decode_io_errors = 0;
-                    let _ = self.event_tx.try_send(AudioEvent::Error(fatal));
+                    let _ = self.event_tx.try_send(AudioEvent::Error {
+                        generation,
+                        message: fatal,
+                    });
                     return DecodeOutcome::Error;
                 }
                 self.consecutive_decode_io_errors =
@@ -79,11 +99,13 @@ impl DecoderThread {
                         "Fatal stream I/O error during decode after {} consecutive failures: {err}",
                         self.consecutive_decode_io_errors
                     );
+                    let generation = self.generation;
                     self.active = None;
                     self.consecutive_decode_io_errors = 0;
-                    let _ = self
-                        .event_tx
-                        .try_send(AudioEvent::Error(format!("Stream I/O error: {err}")));
+                    let _ = self.event_tx.try_send(AudioEvent::Error {
+                        generation,
+                        message: format!("Stream I/O error: {err}"),
+                    });
                     return DecodeOutcome::Error;
                 }
                 tracing::warn!(
@@ -92,15 +114,18 @@ impl DecoderThread {
                     MAX_TRANSIENT_DECODE_IO_ERRORS
                 );
 
+                active.decoder.reset();
                 thread::sleep(TRANSIENT_DECODE_IO_BACKOFF);
                 return DecodeOutcome::Continue;
             }
             Err(err) => {
                 tracing::error!("Fatal decode error: {err}");
+                let generation = self.generation;
                 self.active = None;
-                let _ = self
-                    .event_tx
-                    .try_send(AudioEvent::Error(format!("Decode error: {err}")));
+                let _ = self.event_tx.try_send(AudioEvent::Error {
+                    generation,
+                    message: format!("Decode error: {err}"),
+                });
                 return DecodeOutcome::Error;
             }
         };
@@ -136,10 +161,12 @@ impl DecoderThread {
                 Ok(r) => active.resampler = Some(r),
                 Err(err) => {
                     tracing::error!("Resampler creation failed: {err:#}");
+                    let generation = self.generation;
                     self.active = None;
-                    let _ = self
-                        .event_tx
-                        .try_send(AudioEvent::Error(format!("Resampler error: {err}")));
+                    let _ = self.event_tx.try_send(AudioEvent::Error {
+                        generation,
+                        message: format!("Resampler error: {err}"),
+                    });
                     return DecodeOutcome::Error;
                 }
             }
@@ -152,10 +179,12 @@ impl DecoderThread {
             if src_channels == device_channels {
                 if let Err(err) = resampler.push_and_process(raw_samples, &mut self.pending_pcm) {
                     tracing::error!("Resample error: {err:#}");
+                    let generation = self.generation;
                     self.active = None;
-                    let _ = self
-                        .event_tx
-                        .try_send(AudioEvent::Error(format!("Resample error: {err}")));
+                    let _ = self.event_tx.try_send(AudioEvent::Error {
+                        generation,
+                        message: format!("Resample error: {err}"),
+                    });
                     return DecodeOutcome::Error;
                 }
             } else {
@@ -169,10 +198,12 @@ impl DecoderThread {
                 if let Err(err) = resampler.push_and_process(&self.adapt_buf, &mut self.pending_pcm)
                 {
                     tracing::error!("Resample error: {err:#}");
+                    let generation = self.generation;
                     self.active = None;
-                    let _ = self
-                        .event_tx
-                        .try_send(AudioEvent::Error(format!("Resample error: {err}")));
+                    let _ = self.event_tx.try_send(AudioEvent::Error {
+                        generation,
+                        message: format!("Resample error: {err}"),
+                    });
                     return DecodeOutcome::Error;
                 }
             }

@@ -1,24 +1,38 @@
 use super::*;
 
 impl DecoderThread {
-    pub(super) fn load_and_play(&mut self, source: HttpRangeMediaSource, format_hint: &str) {
+    pub(super) fn load_and_play(
+        &mut self,
+        source: HttpRangeMediaSource,
+        format_hint: &str,
+        generation: u64,
+    ) {
+        self.generation = generation;
         self.active = None;
         self.pending_pcm.clear();
         self.pending_offset = 0;
         self.consecutive_decode_io_errors = 0;
         self.paused = false;
+        self.controls.request_flush();
         self.controls.set_paused(false);
 
-        let _ = self.event_tx.try_send(AudioEvent::Buffering(true));
+        let _ = self.event_tx.try_send(AudioEvent::Buffering {
+            generation,
+            is_buffering: true,
+        });
 
         let (device_rate, device_channels) = match self.ensure_output() {
             Ok(cfg) => cfg,
             Err(err) => {
                 tracing::error!("Failed to initialize audio output: {err:#}");
-                let _ = self.event_tx.try_send(AudioEvent::Buffering(false));
-                let _ = self
-                    .event_tx
-                    .try_send(AudioEvent::Error(format!("Audio output error: {err}")));
+                let _ = self.event_tx.try_send(AudioEvent::Buffering {
+                    generation,
+                    is_buffering: false,
+                });
+                let _ = self.event_tx.try_send(AudioEvent::Error {
+                    generation,
+                    message: format!("Audio output error: {err}"),
+                });
                 return;
             }
         };
@@ -47,8 +61,14 @@ impl DecoderThread {
                     .take_error()
                     .unwrap_or_else(|| format!("Unsupported stream: {err}"));
                 tracing::error!("Symphonia probe failed: {msg} (raw: {err})");
-                let _ = self.event_tx.try_send(AudioEvent::Buffering(false));
-                let _ = self.event_tx.try_send(AudioEvent::Error(msg));
+                let _ = self.event_tx.try_send(AudioEvent::Buffering {
+                    generation,
+                    is_buffering: false,
+                });
+                let _ = self.event_tx.try_send(AudioEvent::Error {
+                    generation,
+                    message: msg,
+                });
                 return;
             }
         };
@@ -60,10 +80,14 @@ impl DecoderThread {
             .iter()
             .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         else {
-            let _ = self.event_tx.try_send(AudioEvent::Buffering(false));
-            let _ = self
-                .event_tx
-                .try_send(AudioEvent::Error("No audio track found in stream".into()));
+            let _ = self.event_tx.try_send(AudioEvent::Buffering {
+                generation,
+                is_buffering: false,
+            });
+            let _ = self.event_tx.try_send(AudioEvent::Error {
+                generation,
+                message: "No audio track found in stream".into(),
+            });
             return;
         };
 
@@ -77,10 +101,14 @@ impl DecoderThread {
             Ok(dec) => dec,
             Err(err) => {
                 tracing::error!("Symphonia decoder init failed: {err}");
-                let _ = self.event_tx.try_send(AudioEvent::Buffering(false));
-                let _ = self
-                    .event_tx
-                    .try_send(AudioEvent::Error(format!("Codec error: {err}")));
+                let _ = self.event_tx.try_send(AudioEvent::Buffering {
+                    generation,
+                    is_buffering: false,
+                });
+                let _ = self.event_tx.try_send(AudioEvent::Error {
+                    generation,
+                    message: format!("Codec error: {err}"),
+                });
                 return;
             }
         };
@@ -91,10 +119,14 @@ impl DecoderThread {
                     Ok(r) => Some(r),
                     Err(err) => {
                         tracing::error!("Resampler init failed: {err:#}");
-                        let _ = self.event_tx.try_send(AudioEvent::Buffering(false));
-                        let _ = self
-                            .event_tx
-                            .try_send(AudioEvent::Error(format!("Resampler error: {err}")));
+                        let _ = self.event_tx.try_send(AudioEvent::Buffering {
+                            generation,
+                            is_buffering: false,
+                        });
+                        let _ = self.event_tx.try_send(AudioEvent::Error {
+                            generation,
+                            message: format!("Resampler error: {err}"),
+                        });
                         return;
                     }
                 }
@@ -113,8 +145,12 @@ impl DecoderThread {
             stats: stats.clone(),
         });
 
-        let _ = self.event_tx.try_send(AudioEvent::Buffering(false));
+        let _ = self.event_tx.try_send(AudioEvent::Buffering {
+            generation,
+            is_buffering: false,
+        });
         let _ = self.event_tx.try_send(AudioEvent::PositionUpdate {
+            generation,
             position: Duration::ZERO,
             buffered_fraction: stats.buffered_fraction(),
         });
@@ -140,6 +176,7 @@ impl DecoderThread {
         match active.format.seek(SeekMode::Coarse, seek_to) {
             Ok(seeked) => {
                 active.decoder.reset();
+                self.controls.request_flush();
                 let pos = active
                     .time_base
                     .map(|tb| {
@@ -148,15 +185,16 @@ impl DecoderThread {
                     })
                     .unwrap_or(target);
                 let _ = self.event_tx.try_send(AudioEvent::PositionUpdate {
+                    generation: self.generation,
                     position: pos,
                     buffered_fraction: active.stats.buffered_fraction(),
                 });
             }
             Err(err) => {
-                tracing::warn!("Seek failed: {err}");
-                let _ = self
-                    .event_tx
-                    .try_send(AudioEvent::Error(format!("Seek failed: {err}")));
+                // A failed seek (for example while on the non-seekable yt-dlp
+                // pipe fallback) should not stop playback. The next decoded
+                // packet will refresh the position in the UI.
+                tracing::warn!("Seek failed (playback continues): {err}");
             }
         }
     }

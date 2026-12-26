@@ -70,7 +70,7 @@ pub enum ThemeMode {
     Dark,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AudioQuality {
     Normal,
     #[default]
@@ -218,6 +218,7 @@ pub enum AudioCommand {
     LoadAndPlay {
         source: HttpRangeMediaSource,
         format_hint: String,
+        generation: u64,
     },
     Pause,
     Resume,
@@ -229,8 +230,15 @@ pub enum AudioCommand {
 impl std::fmt::Debug for AudioCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AudioCommand::LoadAndPlay { format_hint, .. } => {
-                write!(f, "LoadAndPlay(format_hint={format_hint})")
+            AudioCommand::LoadAndPlay {
+                format_hint,
+                generation,
+                ..
+            } => {
+                write!(
+                    f,
+                    "LoadAndPlay(format_hint={format_hint}, generation={generation})"
+                )
             }
             AudioCommand::Pause => write!(f, "Pause"),
             AudioCommand::Resume => write!(f, "Resume"),
@@ -244,6 +252,7 @@ impl std::fmt::Debug for AudioCommand {
 #[derive(Clone, Debug)]
 pub enum AudioEvent {
     PositionUpdate {
+        generation: u64,
         position: Duration,
         buffered_fraction: f32,
     },
@@ -251,8 +260,16 @@ pub enum AudioEvent {
         device_name: String,
         sample_rate_hz: u32,
     },
-    Buffering(bool),
-    TrackEnded,
+    Buffering {
+        generation: u64,
+        is_buffering: bool,
+    },
+    TrackEnded {
+        generation: u64,
+    },
     DeviceChanged,
-    Error(String),
+    Error {
+        generation: u64,
+        message: String,
+    },
 }

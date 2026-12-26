@@ -86,6 +86,7 @@ struct DecoderThread {
     output: Option<AudioOutput>,
     producer: Option<HeapProd<f32>>,
     active: Option<ActiveTrack>,
+    generation: u64,
     paused: bool,
     pending_pcm: Vec<f32>,
     pending_offset: usize,
@@ -109,6 +110,7 @@ impl DecoderThread {
             output: None,
             producer: None,
             active: None,
+            generation: 0,
             paused: false,
             pending_pcm: Vec::with_capacity(8192),
             pending_offset: 0,
@@ -127,9 +129,10 @@ impl DecoderThread {
                 if let Err(err) = self.rebuild_output() {
                     tracing::warn!("Failed to hot-swap audio output device: {err:#}");
                     if self.active.is_none() {
-                        let _ = self
-                            .event_tx
-                            .try_send(AudioEvent::Error(format!("Audio device error: {err}")));
+                        let _ = self.event_tx.try_send(AudioEvent::Error {
+                            generation: self.generation,
+                            message: format!("Audio device error: {err}"),
+                        });
                     }
                 }
             }
@@ -191,8 +194,9 @@ impl DecoderThread {
             AudioCommand::LoadAndPlay {
                 source,
                 format_hint,
+                generation,
             } => {
-                self.load_and_play(source, &format_hint);
+                self.load_and_play(source, &format_hint, generation);
             }
             AudioCommand::Pause => {
                 self.paused = true;
@@ -214,6 +218,9 @@ impl DecoderThread {
                 self.pending_pcm.clear();
                 self.pending_offset = 0;
                 self.consecutive_decode_io_errors = 0;
+                self.output_recovery_attempts = 0;
+                self.next_output_retry_at = None;
+                self.controls.request_flush();
                 self.controls.set_paused(true);
             }
         }
@@ -287,7 +294,9 @@ impl DecoderThread {
         if self.poll_track_end_commands() || self.active.is_some() {
             return;
         }
-        let _ = self.event_tx.try_send(AudioEvent::TrackEnded);
+        let _ = self.event_tx.try_send(AudioEvent::TrackEnded {
+            generation: self.generation,
+        });
     }
 
     fn poll_track_end_commands(&mut self) -> bool {

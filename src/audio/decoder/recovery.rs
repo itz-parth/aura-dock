@@ -31,15 +31,18 @@ impl DecoderThread {
                         "Audio output recovery failed after {} attempts: {err:#}",
                         self.output_recovery_attempts
                     );
+                    let generation = self.generation;
                     self.active = None;
                     self.paused = false;
                     self.pending_pcm.clear();
                     self.pending_offset = 0;
                     self.output_recovery_attempts = 0;
                     self.next_output_retry_at = None;
-                    let _ = self
-                        .event_tx
-                        .try_send(AudioEvent::Error(format!("Audio output error: {err}")));
+                    self.controls.set_paused(true);
+                    let _ = self.event_tx.try_send(AudioEvent::Error {
+                        generation,
+                        message: format!("Audio output error: {err}"),
+                    });
                 } else {
                     let exp = (self.output_recovery_attempts - 1).min(10);
                     let delay_ms = (OUTPUT_RECOVERY_BASE_BACKOFF_MS << exp)
