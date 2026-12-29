@@ -159,7 +159,7 @@ impl YtMusicClient {
                     track_count: parse_track_count(&p.songs),
                     thumbnail_url: select_best_thumbnail(&p.thumbnails),
                 }),
-                SearchResultPlaylist::Podcast(_) | _ => None,
+                _ => None,
             })
             .take(MAX_SEARCH_RESULTS)
             .collect();
