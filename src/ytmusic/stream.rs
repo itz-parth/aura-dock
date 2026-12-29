@@ -2,16 +2,17 @@ use super::buffer::RingBufferState;
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::pin::Pin;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::{Client, StatusCode};
-use symphonia::core::io::{MediaSource, ReadOnlySource};
+use symphonia::core::io::MediaSource;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
@@ -622,25 +623,13 @@ async fn try_ytdlp_fallback(
         "Direct stream fetch failed ({reason}); falling back to yt-dlp stdout pipe for {} at offset {skip_bytes}",
         spec.video_id
     );
-    let shared_pipe = Arc::clone(shared);
     let video_id = spec.video_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        pump_ytdlp_stdout(&shared_pipe, &spec, generation, skip_bytes)
-    })
-    .await;
-    match result {
-        Ok(Ok(())) => {
+    match pump_ytdlp_stdout(shared, &spec, generation, skip_bytes).await {
+        Ok(()) => {
             info!("yt-dlp stdout fallback stream ended for {video_id}");
         }
-        Ok(Err(msg)) => {
+        Err(msg) => {
             set_fatal_error(shared, generation, msg);
-        }
-        Err(join_err) => {
-            set_fatal_error(
-                shared,
-                generation,
-                format!("yt-dlp stdout fallback task failed: {join_err}"),
-            );
         }
     }
     true
@@ -661,7 +650,7 @@ struct PipeAttemptCtx<'a> {
     deno_path: Option<&'a std::path::Path>,
 }
 
-fn pump_ytdlp_stdout(
+async fn pump_ytdlp_stdout(
     shared: &Arc<SharedStream>,
     spec: &YtDlpFallback,
     generation: u64,
@@ -685,20 +674,22 @@ fn pump_ytdlp_stdout(
         deno_path: deno_path.as_deref(),
     };
 
-    match pump_ytdlp_stdout_attempt(&ctx, true) {
+    match pump_ytdlp_stdout_attempt(&ctx, true).await {
         Ok(()) => Ok(()),
         Err(err) if err.retryable => {
             warn!(
                 "yt-dlp pipe fallback with visionos client failed ({}); retrying with default clients",
                 err.message
             );
-            pump_ytdlp_stdout_attempt(&ctx, false).map_err(|err| err.message)
+            pump_ytdlp_stdout_attempt(&ctx, false)
+                .await
+                .map_err(|err| err.message)
         }
         Err(err) => Err(err.message),
     }
 }
 
-fn pump_ytdlp_stdout_attempt(
+async fn pump_ytdlp_stdout_attempt(
     ctx: &PipeAttemptCtx<'_>,
     prefer_visionos: bool,
 ) -> std::result::Result<(), PipeAttemptError> {
@@ -712,6 +703,7 @@ fn pump_ytdlp_stdout_attempt(
         deno_path,
     } = *ctx;
     let mut cmd = Command::new(ytdlp_path);
+    cmd.kill_on_drop(true);
     cmd.args(["--no-config", "--no-playlist", "--no-warnings"]);
     if prefer_visionos {
         cmd.args(["--extractor-args", "youtube:player_client=visionos"]);
@@ -737,7 +729,6 @@ fn pump_ytdlp_stdout_attempt(
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
@@ -749,35 +740,51 @@ fn pump_ytdlp_stdout_attempt(
         ),
         retryable: false,
     })?;
-    let stdout = child.stdout.take().ok_or_else(|| PipeAttemptError {
+    let mut stdout = child.stdout.take().ok_or_else(|| PipeAttemptError {
         message: "yt-dlp fallback produced no stdout pipe".to_string(),
         retryable: false,
     })?;
-    let stderr_thread = child.stderr.take().map(|mut stderr| {
-        thread::spawn(move || {
+    let stderr_task = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
             let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
+            let _ = stderr.read_to_string(&mut text).await;
             text
         })
     });
 
-    let mut source = ReadOnlySource::new(stdout);
     let mut buf = vec![0u8; 64 * 1024];
     let mut skip_remaining = skip_bytes;
     let mut pumped: u64 = 0;
     let mut read_error: Option<String> = None;
 
+    let cancel_notified = shared.seek_notify.notified();
+    tokio::pin!(cancel_notified);
+    let _ = cancel_notified.as_mut().enable();
+
     loop {
-        match source.read(&mut buf) {
+        if is_stream_cancelled(shared, generation) {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Ok(());
+        }
+        let read_res = tokio::select! {
+            res = stdout.read(&mut buf) => res,
+            _ = &mut cancel_notified => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Ok(());
+            }
+        };
+        match read_res {
             Ok(0) => break,
             Ok(n) => {
                 let data = strip_leading_skipped_bytes(&buf[..n], &mut skip_remaining);
                 if data.is_empty() {
                     continue;
                 }
-                if !push_pipe_bytes(shared, generation, data) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if !push_pipe_bytes_async(shared, generation, data).await {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
                     return Ok(());
                 }
                 pumped += data.len() as u64;
@@ -790,13 +797,14 @@ fn pump_ytdlp_stdout_attempt(
         }
     }
 
-    let status = child.wait().map_err(|e| PipeAttemptError {
+    let status = child.wait().await.map_err(|e| PipeAttemptError {
         message: format!("Failed waiting for yt-dlp fallback: {e}"),
         retryable: false,
     })?;
-    let stderr_text = stderr_thread
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
+    let stderr_text = match stderr_task {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => String::new(),
+    };
     let stderr_suffix = last_non_empty_line(&stderr_text)
         .map(|line| format!(" (stderr: {line})"))
         .unwrap_or_default();
@@ -842,24 +850,43 @@ fn pump_ytdlp_stdout_attempt(
     Ok(())
 }
 
-fn push_pipe_bytes(shared: &Arc<SharedStream>, generation: u64, data: &[u8]) -> bool {
+fn is_stream_cancelled(shared: &Arc<SharedStream>, generation: u64) -> bool {
+    shared
+        .state
+        .lock()
+        .map(|state| state.closed || state.generation != generation)
+        .unwrap_or(true)
+}
+
+async fn push_pipe_bytes_async(shared: &Arc<SharedStream>, generation: u64, data: &[u8]) -> bool {
     let mut written = 0usize;
     while written < data.len() {
-        let Ok(mut state) = shared.state.lock() else {
-            return false;
+        let notified = shared.space_notify.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
+
+        let pushed = {
+            let Ok(mut state) = shared.state.lock() else {
+                return false;
+            };
+            if state.closed || state.generation != generation {
+                return false;
+            }
+            let free = state.capacity().saturating_sub(state.unread_bytes());
+            if free > 0 {
+                let n = free.min(data.len() - written);
+                state.push_bytes(&data[written..written + n]);
+                shared.sync_buffered_fraction(&state);
+                shared.cv.notify_all();
+                n
+            } else {
+                0
+            }
         };
-        if state.closed || state.generation != generation {
-            return false;
-        }
-        let free = state.capacity().saturating_sub(state.unread_bytes());
-        if free > 0 {
-            let n = free.min(data.len() - written);
-            state.push_bytes(&data[written..written + n]);
-            shared.sync_buffered_fraction(&state);
-            shared.cv.notify_all();
-            written += n;
+        if pushed > 0 {
+            written += pushed;
         } else {
-            let _ = shared.cv.wait_timeout(state, Duration::from_millis(20));
+            notified.await;
         }
     }
     true
@@ -1354,6 +1381,7 @@ fn strip_leading_skipped_bytes<'a>(data: &'a [u8], skip_remaining: &mut u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     #[test]
     fn parse_content_range_header() {
