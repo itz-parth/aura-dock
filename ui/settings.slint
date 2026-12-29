@@ -289,8 +289,8 @@ export component SettingsView inherits VerticalLayout {
                         enabled: root.cookie-input != "";
                         mouse-cursor: root.cookie-input != "" ? pointer : default;
                         clicked => {
-
                             root.save-cookies(root.cookie-input);
+                            root.cookie-input = "";
                         }
                     }
 

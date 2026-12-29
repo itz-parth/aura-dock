@@ -152,21 +152,27 @@ pub(crate) async fn run_controller(
         }
     };
 
-    let mut yt_client = match YtMusicClient::new(cookies.as_deref()).await {
-        Ok(client) => Arc::new(client),
+    let mut yt_client: Option<Arc<YtMusicClient>> = match YtMusicClient::new(cookies.as_deref()).await {
+        Ok(client) => Some(Arc::new(client)),
         Err(err) => {
             warn!("Failed to initialize authenticated YtMusicClient: {err}; falling back to unauthenticated");
-            Arc::new(
-                YtMusicClient::new_unauthenticated()
-                    .await
-                    .expect("Unauthenticated YtMusicClient initialization"),
-            )
+            match YtMusicClient::new_unauthenticated().await {
+                Ok(client) => Some(Arc::new(client)),
+                Err(unauth_err) => {
+                    warn!("Failed to initialize unauthenticated YtMusicClient (offline?): {unauth_err}");
+                    None
+                }
+            }
         }
     };
 
     let mut smtc: Option<SmtcManager> = None;
     let mut state = ui_state_tx.borrow().clone();
+    if yt_client.is_none() {
+        state.error_banner = Some("YouTube Music unavailable (offline?) — retry search when connected".to_string());
+    }
     let mut config = initial_config;
+    let mut pending_config_save: Option<Instant> = None;
     let load_gen = Arc::new(AtomicU64::new(0));
     let first_audio_started = Mutex::new(None::<(Instant, bool)>);
 
@@ -202,7 +208,17 @@ pub(crate) async fn run_controller(
                         state.error_banner = None;
                         publish_state(&ui_state_tx, &state);
 
-                        let yt_clone = Arc::clone(&yt_client);
+                        if yt_client.is_none() {
+                            if let Ok(c) = YtMusicClient::new_unauthenticated().await {
+                                yt_client = Some(Arc::new(c));
+                            }
+                        }
+                        let Some(yt_clone) = yt_client.clone() else {
+                            state.is_searching = false;
+                            state.error_banner = Some("YouTube Music unavailable (offline?)".to_string());
+                            publish_state(&ui_state_tx, &state);
+                            continue;
+                        };
                         let tx_search = internal_tx.clone();
                         tokio::spawn(async move {
                             match mode {
@@ -228,7 +244,17 @@ pub(crate) async fn run_controller(
                         state.error_banner = None;
                         publish_state(&ui_state_tx, &state);
 
-                        let yt_clone = Arc::clone(&yt_client);
+                        if yt_client.is_none() {
+                            if let Ok(c) = YtMusicClient::new_unauthenticated().await {
+                                yt_client = Some(Arc::new(c));
+                            }
+                        }
+                        let Some(yt_clone) = yt_client.clone() else {
+                            state.is_searching = false;
+                            state.error_banner = Some("YouTube Music unavailable (offline?)".to_string());
+                            publish_state(&ui_state_tx, &state);
+                            continue;
+                        };
                         let tx_pl = internal_tx.clone();
                         tokio::spawn(async move {
                             let result = yt_clone.get_playlist(&trimmed).await;
@@ -378,7 +404,7 @@ pub(crate) async fn run_controller(
                         state.buffered_fraction = 0.0;
                         state.stream_format_hint.clear();
                         state.stream_bitrate_kbps = 0;
-                        *first_audio_started.lock().unwrap() = None;
+                        *first_audio_started.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         if let Some(smtc_mgr) = smtc.as_mut() {
                             let _ = smtc_mgr.update_playback(PlaybackStatus::Stopped, Some(Duration::ZERO));
                         }
@@ -411,7 +437,7 @@ pub(crate) async fn run_controller(
                             state.buffered_fraction = 0.0;
                             state.stream_format_hint.clear();
                             state.stream_bitrate_kbps = 0;
-                            *first_audio_started.lock().unwrap() = None;
+                            *first_audio_started.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             if let Some(smtc_mgr) = smtc.as_mut() {
                                 let _ = smtc_mgr.update_playback(PlaybackStatus::Stopped, Some(Duration::ZERO));
                             }
@@ -494,7 +520,7 @@ pub(crate) async fn run_controller(
                         state.config.volume = clamped;
                         let effective = if state.is_muted { 0.0 } else { clamped };
                         send_audio(&audio_cmd_tx, AudioCommand::SetVolume(effective));
-                        let _ = config::save_config(&config);
+                        pending_config_save = Some(Instant::now() + Duration::from_millis(400));
                         publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::ToggleMute => {
@@ -580,7 +606,7 @@ pub(crate) async fn run_controller(
                         match YtMusicClient::new(Some(&trimmed)).await {
                             Ok(c) => match config::save_auth_cookies(&trimmed) {
                                 Ok(()) => {
-                                    yt_client = Arc::new(c);
+                                    yt_client = Some(Arc::new(c));
                                     state.has_auth_cookies = true;
                                     state.error_banner = None;
                                     state.auth_feedback = Some("Cookies validated and saved".to_string());
@@ -600,15 +626,16 @@ pub(crate) async fn run_controller(
                     }
                     UiCommand::ClearAuthCookies => {
                         let _ = config::clear_auth_cookies();
-                        if let Ok(c) = YtMusicClient::new_unauthenticated().await {
-                            yt_client = Arc::new(c);
-                        }
+                        yt_client = YtMusicClient::new_unauthenticated().await.ok().map(Arc::new);
                         state.has_auth_cookies = false;
                         state.error_banner = None;
                         state.auth_feedback = Some("Cookies cleared".to_string());
                         publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::Quit => {
+                        if pending_config_save.take().is_some() {
+                            let _ = config::save_config(&config);
+                        }
                         send_audio(&audio_cmd_tx, AudioCommand::Stop);
                         flyout_ctrl.quit();
                         break;
@@ -728,7 +755,7 @@ pub(crate) async fn run_controller(
                                 state.stream_format_hint.clear();
                                 state.stream_bitrate_kbps = 0;
                                 state.error_banner = Some("Audio decoder unavailable".to_string());
-                                *first_audio_started.lock().unwrap() = None;
+                                *first_audio_started.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 if let Some(smtc_mgr) = smtc.as_mut() {
                                     let _ = smtc_mgr.update_playback(PlaybackStatus::Stopped, Some(state.position));
                                 }
@@ -750,7 +777,7 @@ pub(crate) async fn run_controller(
                             state.status = PlaybackStatus::Stopped;
                             state.position = Duration::ZERO;
                             state.error_banner = Some(error);
-                            *first_audio_started.lock().unwrap() = None;
+                            *first_audio_started.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             if let Some(smtc_mgr) = smtc.as_mut() {
                                 let _ = smtc_mgr.update_playback(PlaybackStatus::Stopped, Some(Duration::ZERO));
                             }
@@ -762,6 +789,15 @@ pub(crate) async fn run_controller(
             }
 
             _ = tick.tick() => {
+                if let Some(deadline) = pending_config_save {
+                    if Instant::now() >= deadline {
+                        pending_config_save = None;
+                        let cfg_clone = config.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let _ = config::save_config(&cfg_clone);
+                        });
+                    }
+                }
 
                 if smtc.is_none() {
                     if let Ok(hwnd) = hwnd_rx.try_recv() {
@@ -805,7 +841,7 @@ pub(crate) async fn run_controller(
                                 ..
                             }
                     ) {
-                        let mut timer = first_audio_started.lock().unwrap();
+                        let mut timer = first_audio_started.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some((started, true)) = *timer {
                             info!(time_to_first_audio_ms = started.elapsed().as_millis() as u64, "First audio ready");
                             *timer = None;
@@ -849,7 +885,7 @@ pub(crate) async fn run_controller(
 
 
 
-                                if let Some((_, ready)) = first_audio_started.lock().unwrap().as_mut() {
+                                if let Some((_, ready)) = first_audio_started.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                                     *ready = true;
                                 }
                                 PlaybackStatus::Playing
@@ -885,7 +921,7 @@ pub(crate) async fn run_controller(
                                 state.buffered_fraction = 0.0;
                                 state.stream_format_hint.clear();
                                 state.stream_bitrate_kbps = 0;
-                                *first_audio_started.lock().unwrap() = None;
+                                *first_audio_started.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 if let Some(smtc_mgr) = smtc.as_mut() {
                                     let _ = smtc_mgr.update_playback(PlaybackStatus::Stopped, Some(Duration::ZERO));
                                 }
@@ -906,7 +942,7 @@ pub(crate) async fn run_controller(
                             state.stream_format_hint.clear();
                             state.stream_bitrate_kbps = 0;
                             state.error_banner = Some(message);
-                            *first_audio_started.lock().unwrap() = None;
+                            *first_audio_started.lock().unwrap_or_else(|e| e.into_inner()) = None;
                             if let Some(smtc_mgr) = smtc.as_mut() {
                                 let _ = smtc_mgr.update_playback(PlaybackStatus::Stopped, Some(Duration::ZERO));
                             }

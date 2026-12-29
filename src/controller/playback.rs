@@ -19,7 +19,7 @@ pub(super) struct TrackServices<'a> {
     pub(super) audio_cmd_tx: &'a crossbeam_channel::Sender<AudioCommand>,
     pub(super) resolver: &'a Arc<StreamResolver>,
     pub(super) art_cache: &'a Arc<ArtCache>,
-    pub(super) yt_client: &'a Arc<YtMusicClient>,
+    pub(super) yt_client: &'a Option<Arc<YtMusicClient>>,
     pub(super) stream_client: &'a reqwest::Client,
     pub(super) internal_tx: &'a mpsc::Sender<ControllerMsg>,
     pub(super) handle: &'a Handle,
@@ -44,7 +44,7 @@ pub(super) fn start_track(
         internal_tx,
         handle,
     } = services;
-    *first_audio_started.lock().unwrap() = Some((Instant::now(), false));
+    *first_audio_started.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), false));
     // Stop the previous track immediately while the new stream URL resolves;
     // otherwise old audio keeps playing behind a "Buffering" UI.
     super::send_audio(audio_cmd_tx, AudioCommand::Stop);
@@ -124,18 +124,19 @@ pub(super) fn start_track(
     }
 
     if should_fetch_up_next {
-        let yt_clone = Arc::clone(yt_client);
-        let tx_up = internal_tx.clone();
-        let vid = track.video_id.clone();
-        tokio::spawn(async move {
-            if let Ok(tracks) = yt_clone.get_watch_playlist(&vid).await {
-                let _ = tx_up
-                    .send(ControllerMsg::UpNextLoaded {
-                        for_video_id: vid,
-                        tracks,
-                    })
-                    .await;
-            }
-        });
+        if let Some(yt_clone) = yt_client.clone() {
+            let tx_up = internal_tx.clone();
+            let vid = track.video_id.clone();
+            tokio::spawn(async move {
+                if let Ok(tracks) = yt_clone.get_watch_playlist(&vid).await {
+                    let _ = tx_up
+                        .send(ControllerMsg::UpNextLoaded {
+                            for_video_id: vid,
+                            tracks,
+                        })
+                        .await;
+                }
+            });
+        }
     }
 }

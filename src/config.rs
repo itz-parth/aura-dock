@@ -53,11 +53,29 @@ pub fn load_config() -> AppConfig {
     cfg
 }
 
+fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    let tmp_path = path.with_extension("tmp");
+    fs::write(&tmp_path, data)
+        .with_context(|| format!("Failed to write temp file {}", tmp_path.display()))?;
+    fs::rename(&tmp_path, path)
+        .with_context(|| format!("Failed to rename {} to {}", tmp_path.display(), path.display()))?;
+    Ok(())
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn save_config(config: &AppConfig) -> Result<()> {
     let dir = config_dir()?;
     let path = dir.join(CONFIG_FILE);
     let toml_str = toml::to_string_pretty(config).context("Failed to serialize config")?;
-    fs::write(&path, toml_str)
+    write_atomic(&path, toml_str.as_bytes())
         .with_context(|| format!("Failed to write config to {}", path.display()))?;
     debug!("Saved config to {}", path.display());
     Ok(())
@@ -96,7 +114,7 @@ pub fn save_auth_cookies(cookies: &str) -> Result<()> {
     };
     let mut out_blob = CRYPT_INTEGER_BLOB::default();
 
-    unsafe {
+    let protect_result = unsafe {
         CryptProtectData(
             &in_blob,
             None,
@@ -106,9 +124,13 @@ pub fn save_auth_cookies(cookies: &str) -> Result<()> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out_blob,
         )
-        .context("CryptProtectData failed")?;
+        .context("CryptProtectData failed")
+    };
+    zeroize_bytes(&mut input_bytes);
+    protect_result?;
 
-        let encrypted = if !out_blob.pbData.is_null() {
+    let encrypted = unsafe {
+        if !out_blob.pbData.is_null() {
             let bytes = if out_blob.cbData > 0 {
                 std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
             } else {
@@ -118,12 +140,12 @@ pub fn save_auth_cookies(cookies: &str) -> Result<()> {
             bytes
         } else {
             Vec::new()
-        };
+        }
+    };
 
-        let path = config_dir()?.join(AUTH_FILE);
-        fs::write(&path, encrypted)
-            .with_context(|| format!("Failed to write encrypted cookies to {}", path.display()))?;
-    }
+    let path = config_dir()?.join(AUTH_FILE);
+    write_atomic(&path, &encrypted)
+        .with_context(|| format!("Failed to write encrypted cookies to {}", path.display()))?;
 
     Ok(())
 }
@@ -157,7 +179,7 @@ pub fn load_auth_cookies() -> Result<Option<String>> {
     };
     let mut out_blob = CRYPT_INTEGER_BLOB::default();
 
-    let decrypted = unsafe {
+    let mut decrypted = unsafe {
         CryptUnprotectData(
             &in_blob,
             None,
@@ -182,7 +204,14 @@ pub fn load_auth_cookies() -> Result<Option<String>> {
         }
     };
 
-    let text = String::from_utf8(decrypted).context("Decrypted cookies are not valid UTF-8")?;
+    let text = match String::from_utf8(decrypted.clone()) {
+        Ok(s) => s,
+        Err(err) => {
+            zeroize_bytes(&mut decrypted);
+            return Err(err).context("Decrypted cookies are not valid UTF-8");
+        }
+    };
+    zeroize_bytes(&mut decrypted);
     Ok(Some(text))
 }
 
