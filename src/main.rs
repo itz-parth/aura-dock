@@ -31,6 +31,7 @@ fn main() -> Result<()> {
     };
 
     let _log_guard = init_logging();
+    logging::install_panic_hook();
     info!("Starting Aura-Dock (rust-ytm-widget)");
 
     let initial_config = config::load_config();

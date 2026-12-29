@@ -162,6 +162,13 @@ pub fn run_ui(
 
     window.set_is_dark(initial_dark);
     pill.set_is_dark(initial_dark);
+    window.set_app_version(env!("CARGO_PKG_VERSION").into());
+    window.set_ytdlp_available(
+        crate::ytmusic::resolver::find_executable("yt-dlp.exe", "yt-dlp.yt-dlp").is_some(),
+    );
+    window.set_deno_available(
+        crate::ytmusic::resolver::find_executable("deno.exe", "DenoLand.Deno").is_some(),
+    );
     apply_state_to_windows(&window, &pill, &initial_state, &mut cache.borrow_mut());
 
     let flyout = flyout_cell;

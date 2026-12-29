@@ -272,6 +272,19 @@ fn wire_settings_callbacks(
         send_ui_cmd(&tx, UiCommand::ClearAuthCookies);
     });
 
+    window.on_open_logs(move || {
+        if let Ok(dir) = crate::config::logs_dir() {
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = dir;
+            }
+        }
+    });
+
     let tx = cmd_tx.clone();
     let win_weak = window.as_weak();
     window.on_dismiss_error(move || {

@@ -1,6 +1,7 @@
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
-export component SettingsView inherits VerticalLayout {
+export component SettingsView inherits ScrollView {
     in property <int> theme-mode: 0;
     in property <bool> launch-on-startup: false;
     in property <bool> show-taskbar-pill: true;
@@ -8,6 +9,9 @@ export component SettingsView inherits VerticalLayout {
     in property <bool> has-auth-cookies: false;
     in-out property <string> cookie-input: "";
     in-out property <string> cookie-feedback: "";
+    in property <string> app-version: "0.1.0";
+    in property <bool> ytdlp-available: false;
+    in property <bool> deno-available: false;
 
     callback set-theme-mode(int);
     callback toggle-startup();
@@ -15,7 +19,9 @@ export component SettingsView inherits VerticalLayout {
     callback set-audio-quality(int);
     callback save-cookies(string);
     callback clear-cookies();
+    callback open-logs();
 
+    VerticalLayout {
     padding: 4px;
     spacing: 10px;
 
@@ -273,6 +279,13 @@ export component SettingsView inherits VerticalLayout {
                 }
             }
 
+            Text {
+                text: "Stored locally with Windows DPAPI. Cookies grant Google account session access; click Clear to remove.";
+                color: Theme.text-muted;
+                font-size: 9.5px;
+                wrap: word-wrap;
+            }
+
             HorizontalLayout {
                 spacing: 8px;
                 height: 28px;
@@ -330,5 +343,72 @@ export component SettingsView inherits VerticalLayout {
                 }
             }
         }
+    }
+
+    Rectangle {
+        border-radius: 10px;
+        background: Theme.bg-card;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VerticalLayout {
+            padding: 10px;
+            spacing: 6px;
+
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: "About & Diagnostics";
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    font-weight: 600;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: "v" + root.app-version;
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.ytdlp-available ? "yt-dlp: Ready" : "yt-dlp: Missing (winget install yt-dlp.yt-dlp)";
+                    color: root.ytdlp-available ? Theme.accent-cyan : Theme.danger;
+                    font-size: 10.5px;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: root.deno-available ? "deno: Ready" : "deno: Optional";
+                    color: root.deno-available ? Theme.accent-cyan : Theme.text-muted;
+                    font-size: 10.5px;
+                }
+            }
+
+            Rectangle {
+                height: 26px;
+                border-radius: 6px;
+                background: logs-ta.has-hover ? Theme.bg-card-hover : Theme.bg-input;
+                border-width: 1px;
+                border-color: Theme.border;
+
+                logs-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.open-logs(); }
+                }
+
+                Text {
+                    text: "Open Logs Folder";
+                    color: Theme.text-primary;
+                    font-size: 11px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
     }
 }

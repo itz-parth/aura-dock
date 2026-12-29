@@ -75,6 +75,9 @@ export component MainWindow inherits Window {
     in property <int> audio-quality: 1;
     in property <bool> has-auth-cookies: false;
     in property <string> auth-feedback: "";
+    in property <string> app-version: "0.1.0";
+    in property <bool> ytdlp-available: false;
+    in property <bool> deno-available: false;
 
 
     callback hide-flyout();
@@ -102,6 +105,7 @@ export component MainWindow inherits Window {
     callback set-audio-quality(int);
     callback save-cookies(string);
     callback clear-cookies();
+    callback open-logs();
     callback dismiss-error();
 
     FocusScope {
@@ -401,6 +405,9 @@ export component MainWindow inherits Window {
                     audio-quality: root.audio-quality;
                     has-auth-cookies: root.has-auth-cookies;
                     cookie-feedback: root.auth-feedback;
+                    app-version: root.app-version;
+                    ytdlp-available: root.ytdlp-available;
+                    deno-available: root.deno-available;
 
                     set-theme-mode(m) => { root.set-theme-mode(m); }
                     toggle-startup => { root.toggle-startup(); }
@@ -408,6 +415,7 @@ export component MainWindow inherits Window {
                     set-audio-quality(q) => { root.set-audio-quality(q); }
                     save-cookies(c) => { root.save-cookies(c); }
                     clear-cookies => { root.clear-cookies(); }
+                    open-logs => { root.open-logs(); }
                 }
 
 
