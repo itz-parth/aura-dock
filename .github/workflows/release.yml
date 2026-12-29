@@ -30,20 +30,35 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Package binary and checksum
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Package portable binary, installer, and checksums
         shell: pwsh
         run: |
-          $version = "${{ github.ref_name }}"
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart('v')
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/release/aura-dock.exe" "dist/aura-dock-$version-windows-x64.exe"
-          $hash = (Get-FileHash "dist/aura-dock-$version-windows-x64.exe" -Algorithm SHA256).Hash
-          "$hash  aura-dock-$version-windows-x64.exe" | Set-Content "dist/aura-dock-$version-windows-x64.exe.sha256"
 
-      - name: Create draft GitHub Release
+          $portable = "dist/aura-dock-$tag-windows-x64.exe"
+          Copy-Item "target/release/aura-dock.exe" $portable
+          $portableHash = (Get-FileHash $portable -Algorithm SHA256).Hash
+          "$portableHash  aura-dock-$tag-windows-x64.exe" | Set-Content "$portable.sha256"
+
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "packaging\installer.iss"
+          $installer = "dist/aura-dock-v$version-setup-x64.exe"
+          if (-not (Test-Path $installer)) {
+            throw "Expected installer at $installer"
+          }
+          $installerHash = (Get-FileHash $installer -Algorithm SHA256).Hash
+          "$installerHash  aura-dock-v$version-setup-x64.exe" | Set-Content "$installer.sha256"
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: |
-            dist/aura-dock-*-windows-x64.exe
-            dist/aura-dock-*-windows-x64.exe.sha256
+            dist/aura-dock-*.exe
+            dist/aura-dock-*.exe.sha256

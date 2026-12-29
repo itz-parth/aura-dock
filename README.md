@@ -12,6 +12,7 @@ Click the compact **taskbar pill** on the left side of the Windows 11 taskbar (o
 
 ## Table of Contents
 
+- [Download](#download)
 - [Features](#features)
 - [Architecture](#architecture)
 - [Prerequisites](#prerequisites)
@@ -21,6 +22,18 @@ Click the compact **taskbar pill** on the left side of the Windows 11 taskbar (o
 - [Troubleshooting](#troubleshooting)
 - [Contributing](#contributing)
 - [License](#license)
+
+---
+
+## Download
+
+Download the latest Windows build directly from **[GitHub Releases](https://github.com/itz-parth/aura-dock/releases/latest)**:
+
+- **Installer (recommended):** `aura-dock-vX.Y.Z-setup-x64.exe` — per-user install (no admin required), Start Menu shortcut, optional launch on startup, clean uninstall.
+- **Portable:** `aura-dock-vX.Y.Z-windows-x64.exe` — single standalone executable.
+- Each release includes `.sha256` checksums.
+
+> **Note:** Unsigned beta builds may trigger a Windows Defender SmartScreen prompt (`More info` → `Run anyway`). See [Privacy & Disclaimer](docs/PRIVACY.md) for details.
 
 ---
 
@@ -49,8 +62,8 @@ Click the compact **taskbar pill** on the left side of the Windows 11 taskbar (o
 - **Windows OS Integration**
   - System tray fallback menu (`Show/Hide Flyout`, `Show/Hide Taskbar Pill`, `Play/Pause`, `Next`, `Previous`, `Quit`)
   - Windows System Media Transport Controls (SMTC) via `souvlaki` for hardware media keys and the Action Center media card
-  - Single-instance enforcement (`Global\AuraDock_SingleInstance` + `AuraDock_Wake` broadcast)
-  - Optional launch-on-startup registry toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YtmWidget`)
+  - Single-instance enforcement (`Local\AuraDock_SingleInstance` + `AuraDock_Wake` broadcast)
+  - Optional launch-on-startup registry toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AuraDock`)
   - Optional browser cookie import encrypted with **Windows DPAPI** (`auth.bin`)
 
 ---
@@ -103,7 +116,7 @@ winget install -e --id yt-dlp.yt-dlp
 cargo check
 cargo clippy --all-targets -- -D warnings
 
-# Run unit tests (31 tests: queue, SMTC, tray, flyout, pill geometry, stream, resolver, art cache)
+# Run unit tests (78 tests: queue, SMTC, tray, flyout, pill geometry, stream, resolver, art cache, config)
 cargo test
 
 # Run debug build
