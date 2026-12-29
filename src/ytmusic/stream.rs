@@ -17,7 +17,9 @@ use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use crate::state::AudioQuality;
-use crate::ytmusic::resolver::{find_executable, ytdlp_audio_format_selector, ResolvedStream};
+use crate::ytmusic::resolver::{
+    find_executable, validate_video_id, ytdlp_audio_format_selector, ResolvedStream,
+};
 
 pub const BUFFER_CAPACITY: usize = 3 * 1024 * 1024;
 
@@ -644,68 +646,76 @@ struct PipeAttemptError {
     retryable: bool,
 }
 
+struct PipeAttemptCtx<'a> {
+    shared: &'a Arc<SharedStream>,
+    spec: &'a YtDlpFallback,
+    generation: u64,
+    skip_bytes: u64,
+    watch_url: &'a str,
+    ytdlp_path: &'a std::path::Path,
+    deno_path: Option<&'a std::path::Path>,
+}
+
 fn pump_ytdlp_stdout(
     shared: &Arc<SharedStream>,
     spec: &YtDlpFallback,
     generation: u64,
     skip_bytes: u64,
 ) -> std::result::Result<(), String> {
+    if let Err(err) = validate_video_id(&spec.video_id) {
+        return Err(err.to_string());
+    }
     let watch_url = format!("https://www.youtube.com/watch?v={}", spec.video_id);
-    let ytdlp_path = find_executable("yt-dlp.exe", "yt-dlp.yt-dlp");
+    let Some(ytdlp_path) = find_executable("yt-dlp.exe", "yt-dlp.yt-dlp") else {
+        return Err("yt-dlp.exe not found in PATH or WinGet".to_string());
+    };
     let deno_path = find_executable("deno.exe", "DenoLand.Deno");
-
-    match pump_ytdlp_stdout_attempt(
+    let ctx = PipeAttemptCtx {
         shared,
         spec,
         generation,
         skip_bytes,
-        &watch_url,
-        &ytdlp_path,
-        &deno_path,
-        true,
-    ) {
+        watch_url: &watch_url,
+        ytdlp_path: &ytdlp_path,
+        deno_path: deno_path.as_deref(),
+    };
+
+    match pump_ytdlp_stdout_attempt(&ctx, true) {
         Ok(()) => Ok(()),
         Err(err) if err.retryable => {
             warn!(
                 "yt-dlp pipe fallback with visionos client failed ({}); retrying with default clients",
                 err.message
             );
-            pump_ytdlp_stdout_attempt(
-                shared,
-                spec,
-                generation,
-                skip_bytes,
-                &watch_url,
-                &ytdlp_path,
-                &deno_path,
-                false,
-            )
-            .map_err(|err| err.message)
+            pump_ytdlp_stdout_attempt(&ctx, false).map_err(|err| err.message)
         }
         Err(err) => Err(err.message),
     }
 }
 
 fn pump_ytdlp_stdout_attempt(
-    shared: &Arc<SharedStream>,
-    spec: &YtDlpFallback,
-    generation: u64,
-    skip_bytes: u64,
-    watch_url: &str,
-    ytdlp_path: &std::path::Path,
-    deno_path: &std::path::Path,
+    ctx: &PipeAttemptCtx<'_>,
     prefer_visionos: bool,
 ) -> std::result::Result<(), PipeAttemptError> {
+    let PipeAttemptCtx {
+        shared,
+        spec,
+        generation,
+        skip_bytes,
+        watch_url,
+        ytdlp_path,
+        deno_path,
+    } = *ctx;
     let mut cmd = Command::new(ytdlp_path);
     cmd.args(["--no-config", "--no-playlist", "--no-warnings"]);
     if prefer_visionos {
         cmd.args(["--extractor-args", "youtube:player_client=visionos"]);
     }
-    cmd.args(["-f", &spec.format_selector, "-o", "-", watch_url]);
+    cmd.args(["-f", &spec.format_selector, "-o", "-", "--", watch_url]);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if deno_path.is_file() {
+    if let Some(deno_path) = deno_path.filter(|p| p.is_file()) {
         if let Some(deno_dir) = deno_path.parent() {
             let mut paths: Vec<std::path::PathBuf> = std::env::var_os("PATH")
                 .map(|p| std::env::split_paths(&p).collect())
@@ -910,7 +920,7 @@ async fn fetch_range_chunk(
             url.len()
         )));
     }
-    let (request_url, range_header, _ipv6_hint) = build_range_request(url, fetch_offset, range_end);
+    let (request_url, range_header) = build_range_request(url, fetch_offset, range_end);
     let mut sent_header_names: Vec<String> = headers
         .iter()
         .map(|(k, _)| k.to_ascii_lowercase())
@@ -1219,32 +1229,11 @@ fn set_fatal_error(shared: &Arc<SharedStream>, generation: u64, msg: String) -> 
     true
 }
 
-fn build_range_request(
-    url: &str,
-    fetch_offset: u64,
-    range_end: u64,
-) -> (String, Option<String>, Option<String>) {
+fn build_range_request(url: &str, fetch_offset: u64, range_end: u64) -> (String, Option<String>) {
     (
         url.to_string(),
         Some(format!("bytes={fetch_offset}-{range_end}")),
-        extract_ipv6_from_url(url),
     )
-}
-
-fn extract_ipv6_from_url(url: &str) -> Option<String> {
-    let query_start = url.find('?')?;
-    let query = &url[query_start + 1..];
-
-    for param in query.split('&') {
-        if let Some(value) = param.strip_prefix("ip=") {
-            let decoded = value.replace("%3A", ":").replace("%3a", ":");
-
-            if decoded.contains(':') && decoded.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
-                return Some(decoded);
-            }
-        }
-    }
-    None
 }
 
 fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
@@ -1587,7 +1576,7 @@ mod tests {
 
     #[test]
     fn build_range_request_uses_range_header_for_googlevideo() {
-        let (url, hdr, _ipv6) = build_range_request(
+        let (url, hdr) = build_range_request(
             "https://rr3---sn-abc.googlevideo.com/videoplayback?expire=123&itag=140",
             0,
             262143,
@@ -1598,7 +1587,7 @@ mod tests {
         );
         assert_eq!(hdr.as_deref(), Some("bytes=0-262143"));
 
-        let (url2, hdr2, _) = build_range_request("https://cdn.example.com/audio.m4a", 1024, 2047);
+        let (url2, hdr2) = build_range_request("https://cdn.example.com/audio.m4a", 1024, 2047);
         assert_eq!(url2, "https://cdn.example.com/audio.m4a");
         assert_eq!(hdr2.as_deref(), Some("bytes=1024-2047"));
     }

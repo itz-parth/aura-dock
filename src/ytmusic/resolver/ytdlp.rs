@@ -1,6 +1,22 @@
-use std::process::{Command, Output};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use super::*;
+
+const YTDLP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub(crate) fn validate_video_id(video_id: &str) -> Result<()> {
+    let valid = !video_id.is_empty()
+        && video_id.len() <= 64
+        && video_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid {
+        anyhow::bail!("Invalid YouTube video ID");
+    }
+    Ok(())
+}
 
 impl StreamResolver {
     pub(super) async fn resolve_via_rusty_ytdl(
@@ -188,8 +204,8 @@ pub(crate) fn ytdlp_audio_format_selector(quality: AudioQuality) -> &'static str
 }
 
 fn ytdlp_command(
-    ytdlp_path: &std::path::Path,
-    deno_path: &std::path::Path,
+    ytdlp_path: &Path,
+    deno_path: Option<&Path>,
     format_selector: &str,
     watch_url: &str,
     prefer_visionos: bool,
@@ -209,12 +225,13 @@ fn ytdlp_command(
         format_selector,
         "--print",
         "%(protocol)s\t%(ext)s\t%(abr)s\t%(filesize)s\t%(http_headers)j\t%(url)s",
+        "--",
         watch_url,
     ]);
 
-    if deno_path.is_file() {
+    if let Some(deno_path) = deno_path.filter(|p| p.is_file()) {
         if let Some(deno_dir) = deno_path.parent() {
-            let mut paths: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+            let mut paths: Vec<PathBuf> = std::env::var_os("PATH")
                 .map(|p| std::env::split_paths(&p).collect())
                 .unwrap_or_default();
             let deno_dir_buf = deno_dir.to_path_buf();
@@ -237,14 +254,69 @@ fn ytdlp_command(
     cmd
 }
 
-pub(crate) fn find_executable(exe_name: &str, winget_package_prefix: &str) -> std::path::PathBuf {
-    use std::path::PathBuf;
+fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_thread = stdout_pipe.map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_thread = stderr_pipe.map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(t) = stdout_thread {
+                    let _ = t.join();
+                }
+                if let Some(t) = stderr_thread {
+                    let _ = t.join();
+                }
+                anyhow::bail!("yt-dlp timed out after {}s", timeout.as_secs());
+            }
+            None => std::thread::sleep(Duration::from_millis(25)),
+        }
+    };
+
+    let stdout = stdout_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(crate) fn find_executable(exe_name: &str, winget_package_prefix: &str) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(exe_name);
             if candidate.is_file() {
-                return candidate;
+                return Some(candidate);
             }
         }
     }
@@ -256,48 +328,53 @@ pub(crate) fn find_executable(exe_name: &str, winget_package_prefix: &str) -> st
             .join("WinGet");
         let link_candidate = winget_root.join("Links").join(exe_name);
         if link_candidate.is_file() {
-            return link_candidate;
+            return Some(link_candidate);
         }
         let pkgs_dir = winget_root.join("Packages");
+        let pkg_underscore_prefix = format!("{winget_package_prefix}_");
         if let Ok(entries) = std::fs::read_dir(&pkgs_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().starts_with(winget_package_prefix) {
+                let name_str = name.to_string_lossy();
+                if name_str == winget_package_prefix || name_str.starts_with(&pkg_underscore_prefix)
+                {
                     let candidate = entry.path().join(exe_name);
                     if candidate.is_file() {
-                        return candidate;
+                        return Some(candidate);
                     }
                 }
             }
         }
     }
 
-    PathBuf::from(exe_name)
+    None
 }
 
 pub(crate) async fn resolve_via_ytdlp(
     video_id: &str,
     quality: AudioQuality,
 ) -> Result<ResolvedStream> {
+    validate_video_id(video_id)?;
     let video_id = video_id.to_string();
     tokio::task::spawn_blocking(move || {
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
         let format_selector = ytdlp_audio_format_selector(quality);
 
-        let ytdlp_path = find_executable("yt-dlp.exe", "yt-dlp.yt-dlp");
+        let ytdlp_path = find_executable("yt-dlp.exe", "yt-dlp.yt-dlp")
+            .ok_or_else(|| anyhow::anyhow!("yt-dlp.exe not found in PATH or WinGet"))?;
         let deno_path = find_executable("deno.exe", "DenoLand.Deno");
 
         let run = |prefer_visionos: bool| -> Result<Output> {
             let mut cmd = ytdlp_command(
                 &ytdlp_path,
-                &deno_path,
+                deno_path.as_deref(),
                 format_selector,
                 &watch_url,
                 prefer_visionos,
             );
-            cmd.output().with_context(|| {
+            run_command_with_timeout(&mut cmd, YTDLP_RESOLVE_TIMEOUT).with_context(|| {
                 format!(
-                    "Failed to launch yt-dlp at '{}' (is it installed?)",
+                    "Failed to run yt-dlp at '{}' (is it installed?)",
                     ytdlp_path.display()
                 )
             })
@@ -392,58 +469,14 @@ pub(super) fn last_non_empty_line(text: &str) -> Option<&str> {
 }
 
 pub(super) fn parse_flat_json_headers(json: &str) -> Vec<(String, String)> {
-    let inner = json
-        .trim()
-        .strip_prefix('{')
-        .and_then(|s| s.strip_suffix('}'))
-        .unwrap_or("");
-    if inner.trim().is_empty() {
+    let Ok(map) = serde_json::from_str::<serde_json::Map<String, Value>>(json) else {
         return Vec::new();
-    }
-
-    let mut headers = Vec::new();
-    let mut chars = inner.chars().peekable();
-
-    let parse_str = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| -> Option<String> {
-        while let Some(&c) = chars.peek() {
-            if c.is_whitespace() || c == ',' {
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        if chars.next()? != '"' {
-            return None;
-        }
-        let mut out = String::new();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => return Some(out),
-                '\\' => match chars.next()? {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => out.push(other),
-                },
-                other => out.push(other),
-            }
-        }
-        None
     };
 
-    while let Some(key) = parse_str(&mut chars) {
-        while let Some(&c) = chars.peek() {
-            if c.is_whitespace() || c == ':' {
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        let Some(value) = parse_str(&mut chars) else {
-            break;
+    let mut headers = Vec::new();
+    for (key, value) in map {
+        let Some(val_str) = value.as_str() else {
+            continue;
         };
         let lower_key = key.to_ascii_lowercase();
         let allowed = matches!(
@@ -457,8 +490,8 @@ pub(super) fn parse_flat_json_headers(json: &str) -> Vec<(String, String)> {
                 | "sec-fetch-site"
                 | "sec-fetch-dest"
         );
-        if allowed && !value.is_empty() {
-            headers.push((key, value));
+        if allowed && !val_str.is_empty() {
+            headers.push((key, val_str.to_string()));
         }
     }
 
@@ -494,8 +527,8 @@ mod tests {
     fn ytdlp_command_prefers_visionos_client_when_requested() {
         let args = |prefer_visionos| {
             let cmd = ytdlp_command(
-                std::path::Path::new("yt-dlp.exe"),
-                std::path::Path::new("__missing_deno__"),
+                Path::new("yt-dlp.exe"),
+                None,
                 "bestaudio",
                 "https://www.youtube.com/watch?v=test",
                 prefer_visionos,
@@ -511,45 +544,46 @@ mod tests {
             pair[0] == "--extractor-args" && pair[1] == "youtube:player_client=visionos"
         }));
         assert!(!default.iter().any(|arg| arg == "--extractor-args"));
+        assert!(preferred.windows(2).any(|pair| {
+            pair[0] == "--" && pair[1] == "https://www.youtube.com/watch?v=test"
+        }));
+    }
+
+    #[test]
+    fn validate_video_id_rejects_invalid_characters() {
+        assert!(validate_video_id("dQw4w9WgXcQ").is_ok());
+        assert!(validate_video_id("-bc_123-XYZ").is_ok());
+        assert!(validate_video_id("").is_err());
+        assert!(validate_video_id("abc&list=evil").is_err());
+        assert!(validate_video_id("abc?foo=bar").is_err());
+        assert!(validate_video_id("abc/def").is_err());
     }
 
     #[test]
     fn parse_flat_json_headers_extracts_ytdlp_headers() {
-        let raw = r#"{"User-Agent": "Mozilla/5.0 (Windows NT 10.0)", "Referer": "https://music.youtube.com/", "Origin": "https://music.youtube.com", "Accept": "text/html,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9", "Range": "bytes=0-1", "Host": "example.com", "Sec-Fetch-Mode": "navigate"}"#;
+        let raw = r#"{"User-Agent": "Mozilla/5.0 (Windows NT 10.0)", "Referer": "https://music.youtube.com/", "Origin": "https://music.youtube.com", "Accept": "text/html,*/*;q=0.8", "Accept-Language": "en-US,en;q=0.9", "Range": "bytes=0-1", "Host": "example.com", "Extra": 123, "Sec-Fetch-Mode": "navigate"}"#;
         let parsed = parse_flat_json_headers(raw);
+        let get = |name: &str| {
+            parsed
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
         assert_eq!(parsed.len(), 6);
-        assert_eq!(
-            parsed[0],
-            (
-                "User-Agent".to_string(),
-                "Mozilla/5.0 (Windows NT 10.0)".to_string()
-            )
-        );
-        assert_eq!(
-            parsed[1],
-            (
-                "Referer".to_string(),
-                "https://music.youtube.com/".to_string()
-            )
-        );
-        assert_eq!(
-            parsed[2],
-            (
-                "Origin".to_string(),
-                "https://music.youtube.com".to_string()
-            )
-        );
-        assert_eq!(
-            parsed[3],
-            ("Accept".to_string(), "text/html,*/*;q=0.8".to_string())
-        );
-        assert_eq!(
-            parsed[4],
-            ("Accept-Language".to_string(), "en-US,en;q=0.9".to_string())
-        );
-        assert_eq!(
-            parsed[5],
-            ("Sec-Fetch-Mode".to_string(), "navigate".to_string())
-        );
+        assert_eq!(get("User-Agent"), Some("Mozilla/5.0 (Windows NT 10.0)"));
+        assert_eq!(get("Referer"), Some("https://music.youtube.com/"));
+        assert_eq!(get("Origin"), Some("https://music.youtube.com"));
+        assert_eq!(get("Accept"), Some("text/html,*/*;q=0.8"));
+        assert_eq!(get("Accept-Language"), Some("en-US,en;q=0.9"));
+        assert_eq!(get("Sec-Fetch-Mode"), Some("navigate"));
+    }
+
+    #[test]
+    fn parse_flat_json_headers_handles_unicode_escapes() {
+        let raw = r#"{"User-Agent": "Test\u0020Agent", "Accept": "text\u002fplain"}"#;
+        let parsed = parse_flat_json_headers(raw);
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed.contains(&("User-Agent".to_string(), "Test Agent".to_string())));
+        assert!(parsed.contains(&("Accept".to_string(), "text/plain".to_string())));
     }
 }

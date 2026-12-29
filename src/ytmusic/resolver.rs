@@ -2,7 +2,7 @@ mod innertube;
 mod ytdlp;
 
 pub(crate) use ytdlp::resolve_via_ytdlp;
-pub(crate) use ytdlp::{find_executable, ytdlp_audio_format_selector};
+pub(crate) use ytdlp::{find_executable, validate_video_id, ytdlp_audio_format_selector};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -122,6 +122,7 @@ impl StreamResolver {
         video_id: &str,
         quality: AudioQuality,
     ) -> Result<ResolvedStream> {
+        validate_video_id(video_id)?;
         let started = Instant::now();
         self.invalidate_prefetch(video_id, quality);
 
