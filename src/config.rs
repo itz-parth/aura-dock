@@ -53,6 +53,13 @@ pub fn load_config() -> AppConfig {
     cfg
 }
 
+#[cfg(test)]
+fn parse_config_str(contents: &str) -> AppConfig {
+    let mut cfg = toml::from_str::<AppConfig>(contents).unwrap_or_default();
+    cfg.volume = cfg.volume.clamp(0.0, 1.0);
+    cfg
+}
+
 fn write_atomic(path: &std::path::Path, data: &[u8]) -> Result<()> {
     let tmp_path = path.with_extension("tmp");
     fs::write(&tmp_path, data)
@@ -267,4 +274,58 @@ pub fn is_launch_on_startup_enabled() -> bool {
 #[cfg(not(windows))]
 pub fn is_launch_on_startup_enabled() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{AudioQuality, RepeatMode, ThemeMode};
+
+    #[test]
+    fn parse_config_clamps_volume_and_defaults_missing_fields() {
+        let high = parse_config_str("volume = 2.5\n");
+        assert_eq!(high.volume, 1.0);
+        assert!(high.show_taskbar_pill);
+
+        let low = parse_config_str("volume = -0.3\n");
+        assert_eq!(low.volume, 0.0);
+
+        let invalid = parse_config_str("not valid toml = =");
+        assert_eq!(invalid, AppConfig::default());
+    }
+
+    #[test]
+    fn config_round_trips_through_toml() {
+        let cfg = AppConfig {
+            volume: 0.42,
+            shuffle: true,
+            repeat: RepeatMode::One,
+            theme_mode: ThemeMode::Dark,
+            audio_quality: AudioQuality::Normal,
+            launch_on_startup: false,
+            show_taskbar_pill: false,
+        };
+        let serialized = toml::to_string_pretty(&cfg).expect("serialize config");
+        let parsed = parse_config_str(&serialized);
+        assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn write_atomic_creates_and_replaces_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "aura-dock-config-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.toml");
+
+        write_atomic(&path, b"first").expect("first write");
+        assert_eq!(fs::read(&path).expect("read first"), b"first");
+
+        write_atomic(&path, b"second").expect("second write");
+        assert_eq!(fs::read(&path).expect("read second"), b"second");
+        assert!(!path.with_extension("tmp").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

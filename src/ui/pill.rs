@@ -468,7 +468,7 @@ mod win32 {
                 }
                 let mut cur = tray;
                 let mut found_above = false;
-                for _ in 0..16 {
+                for _ in 0..64 {
                     let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
                         break;
                     };
