@@ -914,7 +914,9 @@ async fn fetch_range_chunk(
     generation: u64,
 ) -> std::result::Result<ChunkOutcome, FetchError> {
     let (fetch_offset, range_end) = range.into_inner();
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    let allowed_scheme = url.starts_with("https://")
+        || (cfg!(test) && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://[::1]:")));
+    if !allowed_scheme {
         return Err(FetchError::Fatal(format!(
             "Invalid stream URL (len={})",
             url.len()

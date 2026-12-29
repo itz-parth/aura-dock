@@ -214,7 +214,7 @@ impl StreamResolver {
                 if lower.contains(".m3u8") || lower.contains("manifest.googlevideo.com") {
                     continue;
                 }
-                if !lower.starts_with("http://") && !lower.starts_with("https://") {
+                if !lower.starts_with("https://") {
                     continue;
                 }
 

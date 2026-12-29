@@ -12,6 +12,9 @@ use crate::state::AlbumArtRgba;
 pub const ART_SIZE: u32 = 128;
 
 pub const MAX_ART_CACHE_ITEMS: usize = 20;
+pub const MAX_ART_BYTES: usize = 5 * 1024 * 1024;
+const MAX_ART_DIMENSION: u32 = 4096;
+const MAX_ART_DECODE_ALLOC: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ArtCache {
@@ -41,6 +44,10 @@ impl ArtCache {
             anyhow::bail!("Thumbnail URL is empty");
         }
 
+        if !url.starts_with("https://") {
+            anyhow::bail!("Thumbnail URL must use HTTPS");
+        }
+
         if let Some(cached) = self.get_cached(url) {
             return Ok(cached);
         }
@@ -54,10 +61,24 @@ impl ArtCache {
             .error_for_status()
             .with_context(|| format!("Thumbnail HTTP error for {url}"))?;
 
-        let bytes = response
-            .bytes()
+        if let Some(len) = response.content_length() {
+            if len > MAX_ART_BYTES as u64 {
+                anyhow::bail!("Thumbnail exceeds max size ({len} bytes)");
+            }
+        }
+
+        let mut bytes = Vec::new();
+        let mut resp = response;
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .context("Failed to read thumbnail response body")?;
+            .context("Failed to read thumbnail response body")?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_ART_BYTES {
+                anyhow::bail!("Thumbnail exceeds max size ({MAX_ART_BYTES} bytes)");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
 
         let art = tokio::task::spawn_blocking(move || downscale_to_rgba128(&bytes))
             .await
@@ -73,7 +94,18 @@ impl ArtCache {
 }
 
 pub fn downscale_to_rgba128(raw_bytes: &[u8]) -> Result<AlbumArtRgba> {
-    let img = image::load_from_memory(raw_bytes).context("Failed to decode thumbnail image")?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(raw_bytes))
+        .with_guessed_format()
+        .context("Failed to detect thumbnail image format")?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ART_DIMENSION);
+    limits.max_image_height = Some(MAX_ART_DIMENSION);
+    limits.max_alloc = Some(MAX_ART_DECODE_ALLOC);
+    reader.limits(limits);
+
+    let img = reader
+        .decode()
+        .context("Failed to decode thumbnail image")?;
     let resized = img.resize_to_fill(ART_SIZE, ART_SIZE, FilterType::Triangle);
     let rgba = resized.to_rgba8();
     let pixels: Arc<[u8]> = Arc::from(rgba.into_raw().into_boxed_slice());

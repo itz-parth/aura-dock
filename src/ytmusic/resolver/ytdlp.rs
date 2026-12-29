@@ -45,13 +45,13 @@ impl StreamResolver {
                 )
             })?;
 
-        if !selected.url.starts_with("http://") && !selected.url.starts_with("https://") {
+        if !selected.url.starts_with("https://") {
             warn!(
                 "Resolved URL for {video_id} is invalid (len={}, starts_with={:?})",
                 selected.url.len(),
                 selected.url.chars().take(16).collect::<String>()
             );
-            anyhow::bail!("Resolved stream URL for {video_id} is not a valid HTTP(S) URL");
+            anyhow::bail!("Resolved stream URL for {video_id} is not a valid HTTPS URL");
         }
 
         let content_length = selected
@@ -191,7 +191,7 @@ pub(super) fn infer_format_hint(fmt: &VideoFormat) -> String {
 
 pub(super) fn is_direct_stream_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    (lower.starts_with("http://") || lower.starts_with("https://"))
+    lower.starts_with("https://")
         && !lower.contains(".m3u8")
         && !lower.contains("manifest.googlevideo.com")
 }
