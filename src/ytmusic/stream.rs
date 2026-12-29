@@ -66,6 +66,7 @@ struct SharedStream {
     state: Mutex<RingBufferState>,
     cv: Condvar,
     seek_notify: Notify,
+    space_notify: Notify,
     buffered_bits: Arc<AtomicU32>,
     last_error: Arc<Mutex<Option<String>>>,
     probe: Mutex<ProbeDiagnostics>,
@@ -150,6 +151,7 @@ impl HttpRangeMediaSource {
             )),
             cv: Condvar::new(),
             seek_notify: Notify::new(),
+            space_notify: Notify::new(),
             buffered_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             last_error: Arc::new(Mutex::new(None)),
             probe: Mutex::new(ProbeDiagnostics::new(&initial_stream)),
@@ -223,6 +225,7 @@ impl Drop for HttpRangeMediaSource {
         }
         self.shared.cv.notify_all();
         self.shared.seek_notify.notify_waiters();
+        self.shared.space_notify.notify_waiters();
     }
 }
 
@@ -247,6 +250,7 @@ impl Read for HttpRangeMediaSource {
                 let n = state.read_available(buf);
                 self.shared.sync_buffered_fraction(&state);
                 self.shared.cv.notify_all();
+                self.shared.space_notify.notify_waiters();
                 return Ok(n);
             }
 
@@ -335,6 +339,7 @@ impl Seek for HttpRangeMediaSource {
 
         self.shared.cv.notify_all();
         self.shared.seek_notify.notify_waiters();
+        self.shared.space_notify.notify_waiters();
 
         Ok(target)
     }
@@ -873,6 +878,10 @@ async fn wait_for_buffer_space(
     required_bytes: usize,
 ) -> bool {
     loop {
+        let notified = shared.space_notify.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
+
         let has_space = {
             let Ok(state) = shared.state.lock() else {
                 return false;
@@ -885,7 +894,7 @@ async fn wait_for_buffer_space(
         if has_space {
             return true;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        notified.await;
     }
 }
 
@@ -1137,6 +1146,10 @@ async fn fetch_range_chunk(
 
         let mut offset = 0usize;
         while offset < data.len() {
+            let notified = shared.space_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+
             let written = {
                 let Ok(mut state) = shared.state.lock() else {
                     return Ok(ChunkOutcome::StaleGeneration);
@@ -1160,7 +1173,7 @@ async fn fetch_range_chunk(
             };
 
             if written == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                notified.await;
             } else {
                 offset += written;
             }
@@ -1390,6 +1403,7 @@ mod tests {
             state: Mutex::new(RingBufferState::new(capacity, total_len)),
             cv: Condvar::new(),
             seek_notify: Notify::new(),
+            space_notify: Notify::new(),
             buffered_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             last_error: Arc::new(Mutex::new(None)),
             probe: Mutex::new(ProbeDiagnostics {
@@ -1600,6 +1614,7 @@ mod tests {
             state: Mutex::new(RingBufferState::new(64 * 1024, Some(1_000_000))),
             cv: Condvar::new(),
             seek_notify: Notify::new(),
+            space_notify: Notify::new(),
             buffered_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             last_error: Arc::new(Mutex::new(None)),
             probe: Mutex::new(ProbeDiagnostics {
