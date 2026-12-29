@@ -76,6 +76,7 @@ struct ActiveTrack {
     sample_buf_spec: Option<SignalSpec>,
     resampler: Option<TrackResampler>,
     last_position_emit: Instant,
+    first_packet_decoded: bool,
 
     stats: StreamStats,
 }

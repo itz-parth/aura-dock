@@ -512,10 +512,9 @@ pub(crate) async fn run_controller(
                                 target
                             };
                             send_audio(&audio_cmd_tx, AudioCommand::Seek(target));
-                            state.position = target;
-                            if let Some(smtc_mgr) = smtc.as_mut() {
-                                let _ = smtc_mgr.update_playback(state.status, Some(target));
-                            }
+                            // Wait for AudioEvent::PositionUpdate from the decoder so
+                            // failed seeks (e.g. non-seekable yt-dlp pipe) do not snap
+                            // the scrubber forward and back.
                             publish_state(&ui_state_tx, &state);
                         }
                     }

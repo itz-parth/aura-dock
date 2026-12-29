@@ -222,6 +222,15 @@ impl DecoderThread {
         }
 
         self.push_pending_to_ringbuf();
+        if let Some(ref mut active) = self.active {
+            if !active.first_packet_decoded {
+                active.first_packet_decoded = true;
+                let _ = self.event_tx.try_send(AudioEvent::Buffering {
+                    generation: self.generation,
+                    is_buffering: false,
+                });
+            }
+        }
         DecodeOutcome::Continue
     }
 }

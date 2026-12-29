@@ -144,17 +144,8 @@ impl DecoderThread {
             sample_buf_spec: None,
             resampler,
             last_position_emit: Instant::now() - POSITION_EMIT_INTERVAL,
+            first_packet_decoded: false,
             stats: stats.clone(),
-        });
-
-        let _ = self.event_tx.try_send(AudioEvent::Buffering {
-            generation,
-            is_buffering: false,
-        });
-        let _ = self.event_tx.try_send(AudioEvent::PositionUpdate {
-            generation,
-            position: Duration::ZERO,
-            buffered_fraction: stats.buffered_fraction(),
         });
     }
 
