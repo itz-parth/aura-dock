@@ -37,7 +37,7 @@ rusty_ytdl = { version = "0.7", default-features = false, features = ["rustls-tl
 # Real-Time Audio Pipeline
 symphonia = { version = "0.5", features = ["isomp4", "aac", "mkv", "ogg", "vorbis", "mp3"] }
 cpal = "0.15"
-ringbuf = "0.4"
+ringbuf = "0.5"
 rubato = "0.15"
 crossbeam-channel = "0.5"
 
