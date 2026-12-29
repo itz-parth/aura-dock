@@ -75,6 +75,15 @@ enum ControllerMsg {
 
 const MAX_SEARCH_ART_ENTRIES: usize = 25;
 
+fn spawn_save_config(cfg: &AppConfig) {
+    let cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = config::save_config(&cfg) {
+            warn!("Failed to save config: {err}");
+        }
+    });
+}
+
 fn send_audio(tx: &Sender<AudioCommand>, cmd: AudioCommand) -> bool {
     match tx.try_send(cmd) {
         Ok(()) => true,
@@ -534,7 +543,7 @@ pub(crate) async fn run_controller(
                         config.shuffle = shuffled;
                         state.config.shuffle = shuffled;
                         sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
-                        let _ = config::save_config(&config);
+                        spawn_save_config(&config);
                         publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::CycleRepeat => {
@@ -542,7 +551,7 @@ pub(crate) async fn run_controller(
                         config.repeat = repeat;
                         state.config.repeat = repeat;
                         sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
-                        let _ = config::save_config(&config);
+                        spawn_save_config(&config);
                         publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::SetFlyoutVisible(visible) => {
@@ -553,7 +562,7 @@ pub(crate) async fn run_controller(
                         config.show_taskbar_pill = visible;
                         state.config.show_taskbar_pill = visible;
                         update_tray_pill_visible(visible);
-                        let _ = config::save_config(&config);
+                        spawn_save_config(&config);
                         publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::ToggleTaskbarPill => {
@@ -562,7 +571,7 @@ pub(crate) async fn run_controller(
                         config.show_taskbar_pill = visible;
                         state.config.show_taskbar_pill = visible;
                         update_tray_pill_visible(visible);
-                        let _ = config::save_config(&config);
+                        spawn_save_config(&config);
                         publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::DismissError => {
@@ -571,12 +580,23 @@ pub(crate) async fn run_controller(
                     }
                     UiCommand::UpdateConfig(mut new_cfg) => {
                         if new_cfg.launch_on_startup != config.launch_on_startup {
-                            if let Err(err) = config::set_launch_on_startup(new_cfg.launch_on_startup) {
-                                warn!("Failed to update startup registry key: {err}");
-                                state.error_banner = Some(format!("Startup registry error: {err}"));
-
-
-                                new_cfg.launch_on_startup = config.launch_on_startup;
+                            let enabled = new_cfg.launch_on_startup;
+                            let reg_result = tokio::task::spawn_blocking(move || {
+                                config::set_launch_on_startup(enabled)
+                            })
+                            .await;
+                            match reg_result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    warn!("Failed to update startup registry key: {err}");
+                                    state.error_banner =
+                                        Some(format!("Startup registry error: {err}"));
+                                    new_cfg.launch_on_startup = config.launch_on_startup;
+                                }
+                                Err(join_err) => {
+                                    warn!("Startup registry task failed: {join_err}");
+                                    new_cfg.launch_on_startup = config.launch_on_startup;
+                                }
                             }
                         }
                         if new_cfg.shuffle != config.shuffle {
@@ -593,7 +613,7 @@ pub(crate) async fn run_controller(
                         state.show_taskbar_pill = config.show_taskbar_pill;
                         state.config = config.clone();
                         sync_queue_to_state(&queue, &mut state, &art_cache, &internal_tx);
-                        let _ = config::save_config(&config);
+                        spawn_save_config(&config);
                         publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::SaveAuthCookies(raw_cookies) => {
@@ -602,30 +622,52 @@ pub(crate) async fn run_controller(
                         state.error_banner = None;
                         publish_state(&ui_state_tx, &state);
 
-
                         match YtMusicClient::new(Some(&trimmed)).await {
-                            Ok(c) => match config::save_auth_cookies(&trimmed) {
-                                Ok(()) => {
-                                    yt_client = Some(Arc::new(c));
-                                    state.has_auth_cookies = true;
-                                    state.error_banner = None;
-                                    state.auth_feedback = Some("Cookies validated and saved".to_string());
+                            Ok(c) => {
+                                let to_save = trimmed.clone();
+                                let save_res = tokio::task::spawn_blocking(move || {
+                                    config::save_auth_cookies(&to_save)
+                                })
+                                .await;
+                                match save_res {
+                                    Ok(Ok(())) => {
+                                        yt_client = Some(Arc::new(c));
+                                        state.has_auth_cookies = true;
+                                        state.error_banner = None;
+                                        state.auth_feedback =
+                                            Some("Cookies validated and saved".to_string());
+                                    }
+                                    Ok(Err(err)) => {
+                                        state.error_banner =
+                                            Some(format!("Failed to encrypt cookies: {err}"));
+                                        state.auth_feedback = Some(
+                                            "Cookies validated but could not be saved".to_string(),
+                                        );
+                                    }
+                                    Err(join_err) => {
+                                        state.error_banner =
+                                            Some(format!("Failed to save cookies: {join_err}"));
+                                        state.auth_feedback = Some(
+                                            "Cookies validated but could not be saved".to_string(),
+                                        );
+                                    }
                                 }
-                                Err(err) => {
-                                    state.error_banner = Some(format!("Failed to encrypt cookies: {err}"));
-                                    state.auth_feedback = Some("Cookies validated but could not be saved".to_string());
-                                }
-                            },
+                            }
                             Err(err) => {
                                 state.error_banner = Some(format!("Cookie auth error: {err}"));
-                                state.has_auth_cookies = config::has_auth_cookies();
-                                state.auth_feedback = Some("Cookies rejected — not saved".to_string());
+                                state.has_auth_cookies = tokio::task::spawn_blocking(
+                                    config::has_auth_cookies,
+                                )
+                                .await
+                                .unwrap_or(false);
+                                state.auth_feedback =
+                                    Some("Cookies rejected — not saved".to_string());
                             }
                         }
                         publish_state(&ui_state_tx, &state);
                     }
                     UiCommand::ClearAuthCookies => {
-                        let _ = config::clear_auth_cookies();
+                        let _ = tokio::task::spawn_blocking(config::clear_auth_cookies).await;
                         yt_client = YtMusicClient::new_unauthenticated().await.ok().map(Arc::new);
                         state.has_auth_cookies = false;
                         state.error_banner = None;

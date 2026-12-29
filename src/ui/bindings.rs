@@ -1,5 +1,11 @@
 use super::*;
 
+fn send_ui_cmd(tx: &mpsc::Sender<UiCommand>, cmd: UiCommand) {
+    if let Err(err) = tx.try_send(cmd) {
+        warn!("Dropped UI command because controller channel is unavailable: {err}");
+    }
+}
+
 pub(super) fn wire_callbacks(
     window: &MainWindow,
     pill: &TaskbarPill,
@@ -26,28 +32,28 @@ fn wire_playback_callbacks(
         if let Some(ref f) = *flyout_c.borrow() {
             f.hide();
         }
-        let _ = tx.try_send(UiCommand::SetFlyoutVisible(false));
+        send_ui_cmd(&tx, UiCommand::SetFlyoutVisible(false));
     });
 
     let tx = cmd_tx.clone();
     window.on_toggle_play_pause(move || {
-        let _ = tx.try_send(UiCommand::TogglePlayPause);
+        send_ui_cmd(&tx, UiCommand::TogglePlayPause);
     });
 
     let tx = cmd_tx.clone();
     window.on_next_clicked(move || {
-        let _ = tx.try_send(UiCommand::Next);
+        send_ui_cmd(&tx, UiCommand::Next);
     });
 
     let tx = cmd_tx.clone();
     window.on_previous_clicked(move || {
-        let _ = tx.try_send(UiCommand::Previous);
+        send_ui_cmd(&tx, UiCommand::Previous);
     });
 
     let tx = cmd_tx.clone();
     window.on_seek_requested(move |secs| {
         let clamped = secs.max(0.0);
-        let _ = tx.try_send(UiCommand::Seek(Duration::from_secs_f32(clamped)));
+        send_ui_cmd(&tx, UiCommand::Seek(Duration::from_secs_f32(clamped)));
     });
 
     let tx = cmd_tx.clone();
@@ -55,7 +61,7 @@ fn wire_playback_callbacks(
     window.on_seek_relative(move |delta| {
         let c = cache_c.borrow();
         let target = clamp_relative_seek(c.position, c.duration, delta);
-        let _ = tx.try_send(UiCommand::Seek(target));
+        send_ui_cmd(&tx, UiCommand::Seek(target));
     });
 
     let tx = cmd_tx.clone();
@@ -70,7 +76,7 @@ fn wire_playback_callbacks(
                 w.set_is_muted(false);
             }
         }
-        let _ = tx.try_send(UiCommand::SetVolume(clamped));
+        send_ui_cmd(&tx, UiCommand::SetVolume(clamped));
     });
 
     let tx = cmd_tx.clone();
@@ -88,22 +94,22 @@ fn wire_playback_callbacks(
                 w.set_is_muted(false);
             }
         }
-        let _ = tx.try_send(UiCommand::SetVolume(new_vol));
+        send_ui_cmd(&tx, UiCommand::SetVolume(new_vol));
     });
 
     let tx = cmd_tx.clone();
     window.on_toggle_mute(move || {
-        let _ = tx.try_send(UiCommand::ToggleMute);
+        send_ui_cmd(&tx, UiCommand::ToggleMute);
     });
 
     let tx = cmd_tx.clone();
     window.on_toggle_shuffle(move || {
-        let _ = tx.try_send(UiCommand::ToggleShuffle);
+        send_ui_cmd(&tx, UiCommand::ToggleShuffle);
     });
 
     let tx = cmd_tx.clone();
     window.on_cycle_repeat(move || {
-        let _ = tx.try_send(UiCommand::CycleRepeat);
+        send_ui_cmd(&tx, UiCommand::CycleRepeat);
     });
 }
 
@@ -121,7 +127,7 @@ fn wire_library_callbacks(
             } else {
                 SearchMode::Songs
             };
-            let _ = tx.try_send(UiCommand::Search { query: q, mode });
+            send_ui_cmd(&tx, UiCommand::Search { query: q, mode });
         }
     });
 
@@ -136,10 +142,13 @@ fn wire_library_callbacks(
     let cache_c = Rc::clone(cache);
     window.on_play_search_track(move |idx| {
         if let Some(track) = cache_c.borrow().search_results.get(idx as usize).cloned() {
-            let _ = tx.try_send(UiCommand::PlayTrack {
-                track,
-                replace_queue: true,
-            });
+            send_ui_cmd(
+                &tx,
+                UiCommand::PlayTrack {
+                    track,
+                    replace_queue: true,
+                },
+            );
         }
     });
 
@@ -147,32 +156,32 @@ fn wire_library_callbacks(
     let cache_c = Rc::clone(cache);
     window.on_enqueue_search_track(move |idx| {
         if let Some(track) = cache_c.borrow().search_results.get(idx as usize).cloned() {
-            let _ = tx.try_send(UiCommand::Enqueue(track));
+            send_ui_cmd(&tx, UiCommand::Enqueue(track));
         }
     });
 
     let tx = cmd_tx.clone();
     window.on_open_playlist(move |playlist_id| {
-        let _ = tx.try_send(UiCommand::OpenPlaylist(playlist_id.to_string()));
+        send_ui_cmd(&tx, UiCommand::OpenPlaylist(playlist_id.to_string()));
     });
 
     let tx = cmd_tx.clone();
     window.on_play_queue_index(move |idx| {
         if idx >= 0 {
-            let _ = tx.try_send(UiCommand::PlayQueueIndex(idx as usize));
+            send_ui_cmd(&tx, UiCommand::PlayQueueIndex(idx as usize));
         }
     });
 
     let tx = cmd_tx.clone();
     window.on_remove_queue_index(move |idx| {
         if idx >= 0 {
-            let _ = tx.try_send(UiCommand::RemoveQueueIndex(idx as usize));
+            send_ui_cmd(&tx, UiCommand::RemoveQueueIndex(idx as usize));
         }
     });
 
     let tx = cmd_tx.clone();
     window.on_clear_upcoming_queue(move || {
-        let _ = tx.try_send(UiCommand::ClearUpcomingQueue);
+        send_ui_cmd(&tx, UiCommand::ClearUpcomingQueue);
     });
 }
 
@@ -212,7 +221,7 @@ fn wire_settings_callbacks(
         if let Some(ref pw) = *pill_win_c.borrow() {
             pw.apply_theme(is_dark);
         }
-        let _ = tx.try_send(UiCommand::UpdateConfig(c.config.clone()));
+        send_ui_cmd(&tx, UiCommand::UpdateConfig(c.config.clone()));
     });
 
     let tx = cmd_tx.clone();
@@ -220,7 +229,7 @@ fn wire_settings_callbacks(
     window.on_toggle_startup(move || {
         let mut c = cache_c.borrow_mut();
         c.config.launch_on_startup = !c.config.launch_on_startup;
-        let _ = tx.try_send(UiCommand::UpdateConfig(c.config.clone()));
+        send_ui_cmd(&tx, UiCommand::UpdateConfig(c.config.clone()));
     });
 
     let tx = cmd_tx.clone();
@@ -235,7 +244,7 @@ fn wire_settings_callbacks(
         if let Some(ref pw) = *pill_win_c.borrow() {
             pw.sync_visibility(enabled);
         }
-        let _ = tx.try_send(UiCommand::SetTaskbarPillVisible(enabled));
+        send_ui_cmd(&tx, UiCommand::SetTaskbarPillVisible(enabled));
     });
 
     let tx = cmd_tx.clone();
@@ -247,20 +256,20 @@ fn wire_settings_callbacks(
         } else {
             AudioQuality::High
         };
-        let _ = tx.try_send(UiCommand::UpdateConfig(c.config.clone()));
+        send_ui_cmd(&tx, UiCommand::UpdateConfig(c.config.clone()));
     });
 
     let tx = cmd_tx.clone();
     window.on_save_cookies(move |cookies| {
         let trimmed = cookies.trim();
         if !trimmed.is_empty() {
-            let _ = tx.try_send(UiCommand::SaveAuthCookies(trimmed.to_string()));
+            send_ui_cmd(&tx, UiCommand::SaveAuthCookies(trimmed.to_string()));
         }
     });
 
     let tx = cmd_tx.clone();
     window.on_clear_cookies(move || {
-        let _ = tx.try_send(UiCommand::ClearAuthCookies);
+        send_ui_cmd(&tx, UiCommand::ClearAuthCookies);
     });
 
     let tx = cmd_tx.clone();
@@ -269,7 +278,7 @@ fn wire_settings_callbacks(
         if let Some(w) = win_weak.upgrade() {
             w.set_error_banner(SharedString::default());
         }
-        let _ = tx.try_send(UiCommand::DismissError);
+        send_ui_cmd(&tx, UiCommand::DismissError);
     });
 }
 
@@ -291,7 +300,7 @@ fn wire_pill_callbacks(
             } else {
                 f.toggle();
             }
-            let _ = tx.try_send(UiCommand::SetFlyoutVisible(f.is_visible()));
+            send_ui_cmd(&tx, UiCommand::SetFlyoutVisible(f.is_visible()));
         }
     });
 
@@ -305,18 +314,18 @@ fn wire_pill_callbacks(
             } else {
                 f.toggle();
             }
-            let _ = tx.try_send(UiCommand::SetFlyoutVisible(f.is_visible()));
+            send_ui_cmd(&tx, UiCommand::SetFlyoutVisible(f.is_visible()));
         }
     });
 
     let tx = cmd_tx.clone();
     pill.on_play_pause_clicked(move || {
-        let _ = tx.try_send(UiCommand::TogglePlayPause);
+        send_ui_cmd(&tx, UiCommand::TogglePlayPause);
     });
 
     let tx = cmd_tx.clone();
     pill.on_next_clicked(move || {
-        let _ = tx.try_send(UiCommand::Next);
+        send_ui_cmd(&tx, UiCommand::Next);
     });
 
     let tx = cmd_tx.clone();
@@ -334,7 +343,7 @@ fn wire_pill_callbacks(
                 w.set_is_muted(false);
             }
         }
-        let _ = tx.try_send(UiCommand::SetVolume(new_vol));
+        send_ui_cmd(&tx, UiCommand::SetVolume(new_vol));
     });
 }
 

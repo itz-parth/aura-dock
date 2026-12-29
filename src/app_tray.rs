@@ -66,23 +66,19 @@ pub(crate) fn poll_tray_on_main_thread(
                 .unwrap_or_default()
         });
         for action in actions {
-            match action {
-                TrayAction::ToggleFlyout => flyout_ctrl.toggle(),
-                TrayAction::ToggleTaskbarPill => {
-                    let _ = ui_cmd_tx.try_send(UiCommand::ToggleTaskbarPill);
+            let cmd = match action {
+                TrayAction::ToggleFlyout => {
+                    flyout_ctrl.toggle();
+                    continue;
                 }
-                TrayAction::TogglePlayPause => {
-                    let _ = ui_cmd_tx.try_send(UiCommand::TogglePlayPause);
-                }
-                TrayAction::Next => {
-                    let _ = ui_cmd_tx.try_send(UiCommand::Next);
-                }
-                TrayAction::Previous => {
-                    let _ = ui_cmd_tx.try_send(UiCommand::Previous);
-                }
-                TrayAction::Quit => {
-                    let _ = ui_cmd_tx.try_send(UiCommand::Quit);
-                }
+                TrayAction::ToggleTaskbarPill => UiCommand::ToggleTaskbarPill,
+                TrayAction::TogglePlayPause => UiCommand::TogglePlayPause,
+                TrayAction::Next => UiCommand::Next,
+                TrayAction::Previous => UiCommand::Previous,
+                TrayAction::Quit => UiCommand::Quit,
+            };
+            if let Err(err) = ui_cmd_tx.try_send(cmd) {
+                tracing::warn!("Failed to forward tray command to controller: {err}");
             }
         }
     });
