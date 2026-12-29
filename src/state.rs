@@ -219,6 +219,7 @@ pub enum AudioCommand {
         source: HttpRangeMediaSource,
         format_hint: String,
         generation: u64,
+        start_paused: bool,
     },
     Pause,
     Resume,
@@ -233,11 +234,12 @@ impl std::fmt::Debug for AudioCommand {
             AudioCommand::LoadAndPlay {
                 format_hint,
                 generation,
+                start_paused,
                 ..
             } => {
                 write!(
                     f,
-                    "LoadAndPlay(format_hint={format_hint}, generation={generation})"
+                    "LoadAndPlay(format_hint={format_hint}, generation={generation}, start_paused={start_paused})"
                 )
             }
             AudioCommand::Pause => write!(f, "Pause"),

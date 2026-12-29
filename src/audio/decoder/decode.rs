@@ -136,7 +136,9 @@ impl DecoderThread {
         let src_rate = spec.rate;
 
         let need_new_buf = match active.sample_buf.as_ref() {
-            Some(buf) => buf.capacity() < decoded.capacity(),
+            Some(buf) => {
+                buf.capacity() < decoded.capacity() || active.sample_buf_spec != Some(spec)
+            }
             None => true,
         };
         if need_new_buf {
@@ -144,6 +146,7 @@ impl DecoderThread {
                 decoded.capacity() as u64,
                 SignalSpec::new(src_rate, spec.channels),
             ));
+            active.sample_buf_spec = Some(spec);
         }
 
         let sample_buf = active.sample_buf.as_mut().expect("sample_buf initialized");

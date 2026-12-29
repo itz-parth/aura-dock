@@ -73,6 +73,7 @@ struct ActiveTrack {
     track_id: u32,
     time_base: Option<TimeBase>,
     sample_buf: Option<SampleBuffer<f32>>,
+    sample_buf_spec: Option<SignalSpec>,
     resampler: Option<TrackResampler>,
     last_position_emit: Instant,
 
@@ -195,8 +196,9 @@ impl DecoderThread {
                 source,
                 format_hint,
                 generation,
+                start_paused,
             } => {
-                self.load_and_play(source, &format_hint, generation);
+                self.load_and_play(source, &format_hint, generation, start_paused);
             }
             AudioCommand::Pause => {
                 self.paused = true;

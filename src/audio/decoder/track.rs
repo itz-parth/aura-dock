@@ -6,15 +6,16 @@ impl DecoderThread {
         source: HttpRangeMediaSource,
         format_hint: &str,
         generation: u64,
+        start_paused: bool,
     ) {
         self.generation = generation;
         self.active = None;
         self.pending_pcm.clear();
         self.pending_offset = 0;
         self.consecutive_decode_io_errors = 0;
-        self.paused = false;
+        self.paused = start_paused;
         self.controls.request_flush();
-        self.controls.set_paused(false);
+        self.controls.set_paused(start_paused);
 
         let _ = self.event_tx.try_send(AudioEvent::Buffering {
             generation,
@@ -140,6 +141,7 @@ impl DecoderThread {
             track_id,
             time_base,
             sample_buf: None,
+            sample_buf_spec: None,
             resampler,
             last_position_emit: Instant::now() - POSITION_EMIT_INTERVAL,
             stats: stats.clone(),

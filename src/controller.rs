@@ -741,12 +741,14 @@ pub(crate) async fn run_controller(
                         if load_gen.load(Ordering::SeqCst) == gen {
                             state.stream_format_hint = format_hint.clone();
                             state.stream_bitrate_kbps = bitrate_kbps;
+                            let start_paused = state.status == PlaybackStatus::Paused;
                             let sent = send_audio(
                                 &audio_cmd_tx,
                                 AudioCommand::LoadAndPlay {
                                     source,
                                     format_hint,
                                     generation: gen,
+                                    start_paused,
                                 },
                             );
                             if !sent {
@@ -760,10 +762,6 @@ pub(crate) async fn run_controller(
                                     let _ = smtc_mgr.update_playback(PlaybackStatus::Stopped, Some(state.position));
                                 }
                                 update_tray_status(PlaybackStatus::Stopped);
-                            } else if state.status == PlaybackStatus::Paused {
-
-
-                                let _ = send_audio(&audio_cmd_tx, AudioCommand::Pause);
                             }
                             publish_state(&ui_state_tx, &state);
                         } else {
