@@ -31,7 +31,6 @@ Download the latest Windows build directly from **[GitHub Releases](https://gith
 
 - **Installer (recommended):** `aura-dock-vX.Y.Z-setup-x64.exe` — per-user install (no admin required), Start Menu shortcut, optional launch on startup, clean uninstall.
 - **Portable:** `aura-dock-vX.Y.Z-windows-x64.exe` — single standalone executable.
-- Each release includes `.sha256` checksums.
 
 > **Note:** Unsigned beta builds may trigger a Windows Defender SmartScreen prompt (`More info` → `Run anyway`). See [Privacy & Disclaimer](docs/PRIVACY.md) for details.
 
